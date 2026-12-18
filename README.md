@@ -1,0 +1,54 @@
+# OpenWing
+
+把 OpenCode 的免费模型接入 Hermes Agent。**OpenCode 负责推理，Hermes 负责工具、审批和会话。** 选择 `openwing` 即可使用，不需要把密钥复制给 Hermes，也不需要启动 HTTP 代理。
+
+这是独立的 Hermes `model-provider` 插件，使用官方 `opencode acp`。它不依赖旧插件，不接管已有的默认模型，不是 OpenCode 或 Nous Research 的官方产品。
+
+## 使用
+
+安装后在 Hermes 或接入它的前端中找 **OpenWing**。也可以只为本次会话指定模型：
+
+```sh
+hermes chat --provider openwing --model opencode/deepseek-v4.1-flash-free --reasoning low
+```
+
+比如，在当前目录保存一份 `orders.csv`：
+
+```csv
+order,due,paid
+A17,30,30
+B42,45,40
+C08,12,12
+```
+
+> 用 read_file 读取 orders.csv，哪笔订单没付清，还差多少？
+
+Hermes 应显示一次 `read_file`，答案是 **B42，还差 5**。只有在 Hermes 允许读取时，模型才会收到文件内容。
+
+**先看数据边界**：推理发生在远端，Hermes 提交的系统提示、记忆、消息、工具说明及结果都可能进入 OpenCode 历史及模型服务。仅处理允许发送的内容。免费额度和 [官方价格](https://opencode.ai/docs/console/models/) 随时可能变化；请遵守 [OpenCode 服务条款](https://opencode.ai/legal/terms-of-service)。[安全说明](SECURITY.md)
+
+## 从源码安装
+
+目标平台：Linux、Python 3.11+、OpenCode v2、支持进程内 `model-provider` 和 `ProviderProfile.create_client` 的 Hermes。验证版本为 OpenCode 2.5.1 与 Hermes Agent 1.0.2（757397c）；使用 Hermes 已有的 `openai`、`jsonschema`、`referencing`。`plugins.isolation` 需为 `in_process`。Windows 暂不支持。
+
+从项目根目录执行：
+
+```sh
+opencode --version
+python3 -m wing --check-all
+hermes plugins doctor . --ci
+python3 install.py
+hermes plugins doctor openwing --ci
+```
+
+安装器把运行文件复制到 `${HERMES_HOME:-$HOME/.hermes}/plugins/openwing`，已有同名目录时停止，不修改配置。用新会话打开模型选择器；之前明确禁用过此 ID 的用户可执行 `hermes plugins enable openwing --no-allow-tool-override`。停用用 `hermes plugins disable openwing`。手动升级前先把已安装目录移到 `plugins` 外备份，再重新安装；回滚时移走新版并放回备份。
+
+## 选模型与排错
+
+- `python3 -m wing` 显示本机 Build 模式与[审核列表](wing/catalog.py)的交集；`--check-all` 还会逐一选择并读取思考档位。两者只做协商，不发聊天请求，不能证明额度充足。选择器可能显示缓存或备用清单，推理前仍会重新核对。
+- 选模后才读取可用档位。请求不支持的档位时优先选不更高的档位，否则使用 CLI 默认值；`none` 不保证上游模型不思考。没有档位的模型不发送档位参数。
+- 若命令找不到，在启动 Hermes 的环境中将 `OPENWING_COMMAND` 设为可信 `opencode` 的绝对路径，不带参数。设 `OPENWING_REUSE=0` 关闭复用。
+- 免费额度耗尽时等待恢复。OpenWing 不会为限额错误重复请求或替换模型。Hermes 自身的重试、辅助任务与回退设置独立，可能另行产生费用。
+- 支持文本、流式回复、函数调用和用量统计；不转发私有思考文本，不支持图片、音频、任意采样控制或通用 OpenAI HTTP 服务。工具依靠模型按文本协议发出请求，格式错误时会拒绝，不能保证每个模型都能稳定调用。
+
+[设计、测试与复现](docs/verification.md) · [ACP](https://opencode.ai/docs/acp/) · [Hermes](https://hermes-agent.nousresearch.com/docs/)

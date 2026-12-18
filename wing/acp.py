@@ -1,0 +1,170 @@
+"""OpenCode v2. No native tools, client file system, MCP or terminal."""
+
+from contextlib import AbstractContextManager
+
+from . import catalog
+from .wire import Failure, Wire
+
+
+def option(data, key):
+    rows = data.get("configOptions")
+    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+        raise Failure("OpenWing: missing ACP options")
+    found = [x for x in rows if x.get("id") == key]
+    if not found and key == "effort":
+        return None, []
+    if len(found) != 1 or not isinstance(found[0].get("options"), list):
+        raise Failure("OpenWing: ambiguous ACP options")
+    return found[0].get("currentValue"), [
+        x.get("value") for x in found[0]["options"] if isinstance(x, dict)
+    ]
+
+
+class Pending(Failure):
+    """The only correctable error, before delivery or execution."""
+
+
+def reject(error):
+    text = str(error).lower()
+    if "provider.free-limit" in text or "free usage limit" in text:
+        raise Failure("OpenWing: OpenCode free allowance exhausted (429); wait for reset")
+    if "429" in text or "rate limit" in text:
+        raise Failure("OpenWing: OpenCode rate limit (429)")
+    raise Failure("OpenWing: ACP rejected request")
+
+
+class Peer(AbstractContextManager):
+    def __init__(self, argv, until, owner=None):
+        self.wire = Wire(argv)
+        self.cwd = self.wire.cwd
+        self.sid = None
+        try:
+            if owner is not None:
+                owner.peer = self
+                if owner.cancelled.is_set():
+                    raise Failure("OpenWing: interrupted")
+            info = self._call(
+                "initialize",
+                until,
+                protocolVersion=1,
+                clientCapabilities={},
+                clientInfo={"name": "openwing", "version": "0.1.0"},
+            )
+            if info.get("protocolVersion") != 1:
+                raise Failure("OpenWing: unsupported ACP")
+            self.config = self._call("session/new", until, cwd=str(self.cwd), mcpServers=[])
+            self.sid = self.config.get("sessionId")
+            if not isinstance(self.sid, str) or not self.sid:
+                raise Failure("OpenWing: no session")
+            if option(self.config, "mode")[0] != "build":
+                self._set("mode", "build", until)
+            self.models = catalog.available(option(self.config, "model")[1])
+        except BaseException:
+            self.close()
+            raise
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self.wire.close()
+
+    def _rpc(self, method, until, **params):
+        self.wire.seq += 1
+        i = self.wire.seq
+        if self.sid:
+            params["sessionId"] = self.sid
+        self.wire.send(dict(method=method, id=i, params=params), until)
+        while True:
+            msg = self.wire.read(until)
+            if "method" not in msg:
+                if "error" in msg:
+                    reject(msg["error"])
+                if (
+                    type(msg.get("id")) is not int
+                    or msg["id"] != i
+                    or not isinstance(msg.get("result"), dict)
+                ):
+                    raise Failure("OpenWing: ACP rejected request")
+                yield msg["result"]
+                return
+            if "id" in msg:
+                reply = (
+                    {"result": {"outcome": {"outcome": "cancelled"}}}
+                    if msg["method"] == "session/request_permission"
+                    else {"error": {"code": -32601, "message": "Denied"}}
+                )
+                self.wire.send(dict(id=msg["id"], **reply), until)
+                raise Failure("OpenWing: server request denied")
+            if msg["method"] != "session/update":
+                continue
+            data = msg.get("params")
+            if (
+                not isinstance(data, dict)
+                or data.get("sessionId") != self.sid
+                or not isinstance(data.get("update"), dict)
+            ):
+                raise Failure("OpenWing: invalid session update")
+            u = data["update"]
+            kind = u.get("sessionUpdate")
+            if kind == "agent_message_chunk" and method == "session/prompt":
+                c = u.get("content")
+                if (
+                    not isinstance(c, dict)
+                    or c.get("type") != "text"
+                    or not isinstance(c.get("text"), str)
+                ):
+                    raise Failure("OpenWing: non-text reply")
+                yield c["text"]
+            elif kind in ("tool_call", "tool_call_update"):
+                if (
+                    kind == "tool_call"
+                    and u.get("status") == "pending"
+                    and method == "session/prompt"
+                ):
+                    raise Pending("OpenWing: native tool pending")
+                raise Failure("OpenWing: native tool blocked")
+            elif kind == "config_option_update" and method == "session/prompt":
+                if u.get("configOptions") != self.config.get("configOptions"):
+                    raise Failure("OpenWing: selection changed during prompt")
+            elif kind not in (
+                "usage_update",
+                "agent_thought_chunk",
+                "session_info_update",
+                "available_commands_update",
+                "config_option_update",
+            ):
+                raise Failure("OpenWing: unexpected ACP action")
+
+    def _call(self, method, until, **params):
+        (result,) = self._rpc(method, until, **params)
+        return result
+
+    def _set(self, key, value, until):
+        self.config = self._call("session/set_config_option", until, configId=key, value=value)
+        if option(self.config, key)[0] != value:
+            raise Failure("OpenWing: ACP selection mismatch")
+
+    def select(self, model, effort, until):
+        if model not in self.models:
+            raise Failure("OpenWing: unavailable or unapproved model")
+        self._set("model", model, until)
+        desired = catalog.effort(effort, option(self.config, "effort")[1])
+        if desired:
+            self._set("effort", desired, until)
+        selected, choices = option(self.config, "model")
+        if option(self.config, "mode")[0] != "build" or selected != model or model not in choices:
+            raise Failure("OpenWing: Build model mismatch")
+        return [v for v in option(self.config, "effort")[1] if v in catalog.LEVELS]
+
+    def ask(self, text, model, effort, until):
+        self.select(model, effort, until)
+        for item in self._rpc("session/prompt", until, prompt=[dict(type="text", text=text)]):
+            if isinstance(item, str):
+                yield item
+            else:
+                if item.get("stopReason") != "end_turn":
+                    raise Failure("OpenWing: incomplete turn")
+                if item.get("usage") is not None and not isinstance(item["usage"], dict):
+                    raise Failure("OpenWing: invalid usage")
+                yield item.get("usage") or {}

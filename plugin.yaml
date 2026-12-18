@@ -1,0 +1,5 @@
+name: openwing
+kind: model-provider
+version: 0.1.0
+description: Use selected free OpenCode models with Hermes-owned tools over ACP.
+author: fs-lx
