@@ -47,7 +47,7 @@ class Exchange(unittest.TestCase):
             ("free", "free allowance"),
             ("foreign", "session"),
             ("oversize", "oversized"),
-            ("native", "pending"),
+            ("native", "native"),
             ("running", "native"),
             ("bad-json", "invalid"),
             ("early", "ended"),

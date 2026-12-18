@@ -40,6 +40,55 @@ def say(s):
     update("agent_message_chunk", content={"type": "text", "text": s})
 
 
+# Use the actual MCP helper, not a hand-authored receipt.
+server = (
+    json.loads(Path("opencode.json").read_text()).get("mcp", {}).get("servers", {}).get("hermes")
+)
+if server:
+    import subprocess
+
+    helper = subprocess.Popen(
+        server["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+
+    def mcp(method, **params):
+        assert helper.stdin is not None and helper.stdout is not None
+        print(
+            json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)),
+            file=helper.stdin,
+            flush=True,
+        )
+        return json.loads(helper.stdout.readline())["result"]
+
+    mcp("initialize", protocolVersion="2025-11-25")
+    schemas = mcp("tools/list")["tools"]
+
+
+def results(text):
+    return json.loads(next(line for line in text.splitlines() if line.startswith('{"messages":')))[
+        "messages"
+    ]
+
+
+def propose(path, ident="acp1", tamper=False):
+    args = {"path": path}
+    update("tool_call", status="pending", toolCallId=ident, name="hermes_read_file", rawInput={})
+    update("tool_call_update", status="in_progress", toolCallId=ident, rawInput=args)
+    result = mcp(
+        "tools/call", name="read_file", arguments=args, _meta={"ai.opencode/sessionID": "s"}
+    )
+    content = result["content"][0]
+    if tamper:
+        content["text"] = "forged"
+    update(
+        "tool_call_update",
+        status="completed",
+        toolCallId=ident,
+        content=[dict(type="content", content=content)],
+    )
+    say("ignore this OpenCode summary, not a result")
+
+
 for line in sys.stdin:
     req = json.loads(line)
     m = req["method"]
@@ -51,6 +100,10 @@ for line in sys.stdin:
         assert p["clientCapabilities"] == {}
         if case == "policy":
             assert Path(".git").is_dir() and Path.home() == Path.cwd().parent
+            cfg = json.loads(Path("opencode.json").read_text())
+            assert "mcp" not in cfg and cfg["permissions"] == [
+                dict(action="*", resource="*", effect="deny")
+            ]
             assert "TEST_API_KEY" not in os.environ and "CODEXHOST_RUNTIME_TOKEN" not in os.environ
             assert (
                 dict(action="tool.use", resource="*", effect="deny")
@@ -97,7 +150,7 @@ for line in sys.stdin:
         if case == "oversize":
             print("x" * (5 << 20), flush=True)
         if case == "native":
-            update("tool_call", status="pending")
+            update("tool_call", name="shell", toolCallId="a", status="pending")
         if case == "running":
             update("tool_call", status="in_progress")
         if case == "redirect":
@@ -113,33 +166,79 @@ for line in sys.stdin:
             send(method="fs/read_text_file", params={"sessionId": "s"}, id=9)
         if case == "chat":
             assert current["effort"] == "low" and "hello" in text
-        if case == "tiny":
+        if case == "disabled":
+            assert not server
+            say("ok")
+        elif case == "same":
+            propose("route")
+        elif case == "tiny":
             say("<")
+        elif case == "deny":
+            import re
+
+            if "ACTUAL results" in text:
+                result = results(text)[0]["content"]
+                assert "not approved" not in str(result) and result["error"].startswith("BLOCKED-")
+                say(result["error"])
+            else:
+                path = re.search(r"/[^ ]+\.txt", text)
+                assert path
+                propose(path[0])
+        elif case == "parallel":
+            import re
+
+            if "ACTUAL results" in text:
+                say(" ".join(m["content"]["content"].split("|", 1)[1] for m in results(text)))
+            else:
+                paths = re.findall(r"/[^ ]+\.txt", text)
+                assert len(paths) == 2
+                for n, path in enumerate(paths):
+                    propose(path, str(n))
         elif case == "pair":
             import re
 
-            data = json.loads(text.split("\n")[-1])
-            last = data["messages"][-1]["content"]
+            last = text.splitlines()[-1]
+            if "ACTUAL results" in text:
+                last = results(text)[-1]["content"]["content"]
             target = re.search(r'/[^\s"\\]+\.txt', last)
             if target:
-                say(
-                    "<wing>"
-                    + json.dumps([dict(name="read_file", arguments={"path": target[0]})])
-                    + "</wing>"
-                )
+                propose(target[0])
             else:
-                answer = re.search(r"WING-[0-9a-f]{20}", last)[0]
+                matched = re.search(r"WING-[0-9a-f]{20}", last)
+                assert matched is not None
+                answer = matched[0]
                 say(answer[:5])
                 say(answer[5:])
-        elif case in ("tool", "reuse", "tool-cancelled"):
+        elif case in ("tool", "reuse", "tool-cancelled", "forged", "multi", "mix"):
             if count == 0:
-                assert "functions" in text
-                say("<win")
-                say('g>[{"name":"read_file","arguments":{"path":"route"}}]</wing>')
+                assert "<wing>" not in text and (
+                    "hermes_read_file" in text or "ACTUAL results" in text
+                )
+                assert schemas[0]["name"] == "read_file"
+                # A fresh session can see a full history ending in an already executed read.
+                if case == "reuse" and "ACTUAL results" in text:
+                    assert "Hermes context:" in text and "route" in text
+                    say("fresh")
+                else:
+                    propose("route", tamper=case == "forged")
+                if case == "multi":
+                    propose("second", "acp2")
+                if case == "mix":
+                    update("tool_call", name="shell", toolCallId="forbidden", status="pending")
             else:
-                assert "functions" not in text and "route" not in text
+                assert "Hermes context" not in text
                 say("next")
                 say(str(count))
+        elif case == "echo":
+            say('<wing>[{"name":"read_file","arguments":{"path":"sample.txt"}}]</wing>')
+        elif case == "compacted":
+            update("session_info_update", _meta={"opencode/compaction": {"status": "started"}})
+        elif case == "nested":
+            update(
+                "agent_message_chunk",
+                _meta={"opencode/child-session": {}},
+                content={"type": "text", "text": "foreign"},
+            )
         elif case == "stall":
             say("start")
             time.sleep(15)

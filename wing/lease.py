@@ -66,7 +66,8 @@ class Slot:
             self.active[stream.token] = stream
             old, self.state = self.state, None
         if old:
-            old.timer.cancel()
+            if old.timer is not None:
+                old.timer.cancel()
             if old.accepts(key, history):
                 return old
             old.discard()

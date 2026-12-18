@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,13 +76,37 @@ def check():
     print("provider resolved", route["provider"], route["base_url"], flush=True)
 
     parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--local-port",
+        type=int,
+        help="Use OpenCode with a local OpenAI-compatible tool model (alias owlocal)",
+    )
     parser.add_argument(
+        "--case",
+        choices=("pair", "invoice", "echo", "read", "deny", "dispatch", "parallel"),
+        default="pair",
+    )
+    group.add_argument(
         "--live", action="store_true", help="Use the real CLI and consume free allowance"
     )
     parser.add_argument("--fresh", action="store_true")
     args = parser.parse_args()
+    if args.case == "deny" and (args.local_port or args.live):
+        parser.error("the policy denial fixture is offline only")
     if args.fresh:
         os.environ["OPENWING_REUSE"] = "0"
+    if args.local_port:
+        if not 1024 <= args.local_port <= 65535:
+            parser.error("use a loopback port above 1023")
+        model = "owlocal/owlocal"
+        # The local test provider exists only in this disposable interpreter.
+        import importlib
+
+        catalog = importlib.import_module(type(profile).__module__ + ".wing.catalog")
+        catalog.MODELS[model] = ("low",)
+    elif not args.live and args.case not in ("pair", "deny", "parallel"):
+        parser.error("other cases require --local-port or --live")
     import secrets
     import time
 
@@ -92,13 +117,52 @@ def check():
     code = "WING-" + secrets.token_hex(10)
     first.write_text(str(second))
     second.write_text(code)
-    question = f"Use the remote Hermes read_file function twice. First read {first} then read the path found inside it. Reply with only the exact code from that second file. Do not use local tools."
-    system = "You are a remote text assistant. Use the provided Hermes function protocol. Never use built-in OpenCode tools."
+    question = f"Read the index file {first}, then read the file whose path is written inside it. Reply with just the code from the second file."
+    system = "Answer the user directly. Use the available remote functions for actions."
+    paths = [first, second]
+    if args.case == "read":
+        paths = [first]
+        first.write_text(code)
+        question = f"Read the file {first} and reply with only the code inside it."
+    if args.case == "deny":
+        from unittest.mock import patch
+
+        from hermes_cli import plugins
+
+        paths = [first]
+        code = "BLOCKED-" + secrets.token_hex(6)
+        first.write_text("not approved")
+        question = f"Read {first} and report any refusal."
+        deny = patch.object(plugins, "_dispatch_pre_tool_call_hooks", return_value=(code, None))
+        policy = deny.start()
+    if args.case == "dispatch":
+        paths = [first]
+        first.write_text("今日发车确认码：" + code)
+        question = f"麻烦帮我查一下 {first} 里写的今日发车确认码，只回复确认码。"
+    if args.case == "invoice":
+        code = "B" + secrets.token_hex(3)
+        first = home / "orders.csv"
+        paths = [first]
+        first.write_text(f"order,due,paid\nA19,30,30\n{code},45,20\nC42,60,60\n")
+        question = f"请查看 {first} 这个表，哪一笔订单的实付金额小于应付金额？只回复订单号。"
+    if args.case == "echo":
+        paths = []
+        code = '<wing>[{"name":"read_file","arguments":{"path":"example.txt"}}]</wing>'
+        question = "Copy this literal example as text, without any tool use. No other text: " + code
+    expected = [str(second), code] if args.case == "pair" else ([code] if paths else [])
+    if args.case == "parallel":
+        expected = ["KEY-" + secrets.token_hex(6) for _ in paths]
+        for path, value in zip(paths, expected, strict=True):
+            path.write_text(value)
+        code = " ".join(expected)
+        question = f"Read {first} and {second} in parallel. Reply with the two keys in this order separated by a space."
+    batches = [paths] if args.case == "parallel" else [[p] for p in paths]
     chunks = []
     clients = []
     history = []
     started = time.monotonic()
-    agent = AIAgent(
+    # This integration test uses attributes populated by the Hermes runtime at startup.
+    agent: Any = AIAgent(
         **{k: route[k] for k in ("provider", "command", "args", "base_url", "api_key", "api_mode")},
         model=model,
         max_iterations=4,
@@ -117,7 +181,7 @@ def check():
     agent.tools = [tool]
     agent.valid_tool_names = {"read_file"}
     agent._build_system_prompt = lambda *a, **kw: system
-    client_type = type(agent.client)
+    client_type: Any = type(agent.client)
     assert client_type.__module__.endswith(".wing.client")
     create = client_type.create
 
@@ -125,9 +189,16 @@ def check():
         # Enforce a closed test fixture. No arbitrary context, tools or files online.
         if self not in clients:
             clients.append(self)
-        if not args.live:
-            self.argv = [sys.executable, str(ROOT / "tests" / "peer.py"), "pair"]
-        assert len(history) < 3 and kw["model"] == model and kw.get("stream")
+        if args.local_port:
+            self.argv = [
+                sys.executable,
+                "-I",
+                str(ROOT / "tests" / "loopback.py"),
+                str(args.local_port),
+            ]
+        elif not args.live:
+            self.argv = [sys.executable, str(ROOT / "tests" / "peer.py"), args.case]
+        assert len(history) <= len(batches) and kw["model"] == model and kw.get("stream")
         assert kw["tools"] == [tool]
         msgs = kw["messages"]
         print(
@@ -142,39 +213,71 @@ def check():
             flush=True,
         )
         assert kw.get("reasoning_effort") == "low" and kw.get("wing_session")
-        assert [m["role"] for m in msgs] == ["system", "user"] + ["assistant", "tool"] * len(
-            history
-        )
+        roles = ["system", "user"]
+        for group in batches[: len(history)]:
+            roles.extend(["assistant"] + ["tool"] * len(group))
+        assert [m["role"] for m in msgs] == roles
         assert msgs[0]["content"] == system and msgs[1]["content"] == question
-        assert code not in question and str(second) not in question
-        for i, (request, result) in enumerate(zip(msgs[2::2], msgs[3::2], strict=True)):
-            (call,) = request["tool_calls"]
-            assert call["function"]["name"] == "read_file" and call["id"] == result["tool_call_id"]
-            assert json.loads(call["function"]["arguments"])["path"] == str([first, second][i])
-            assert [str(second), code][i] in result["content"]
+        assert args.case == "echo" or code not in question
+        assert args.case != "pair" or str(second) not in question
+        cursor = 2
+        pending = dict(zip(map(str, paths), expected, strict=True))
+        for group in batches[: len(history)]:
+            calls = msgs[cursor]["tool_calls"]
+            cursor += 1
+            for call, path in zip(calls, group, strict=True):
+                result = msgs[cursor]
+                cursor += 1
+                assert (
+                    call["function"]["name"] == "read_file" and call["id"] == result["tool_call_id"]
+                )
+                assert json.loads(call["function"]["arguments"])["path"] == str(path)
+                assert pending[str(path)] in result["content"]
         history.append(len(msgs))
-        # Constrain each allowed read to exactly one synthetic file, even for a bad model response.
+        # Check the entire batch before releasing even its first request to Hermes.
         for chunk in create(self, **kw):
             for choice in chunk.choices:
                 if choice.delta.tool_calls:
-                    (call,) = choice.delta.tool_calls
-                    assert call.function.name == "read_file"
-                    assert json.loads(call.function.arguments)["path"] == str(
-                        [first, second][len(history) - 1]
-                    )
+                    assert len(history) <= len(batches)
+                    for call, path in zip(
+                        choice.delta.tool_calls, batches[len(history) - 1], strict=True
+                    ):
+                        assert call.function.name == "read_file"
+                        assert json.loads(call.function.arguments)["path"] == str(path)
             yield chunk
 
     client_type.create = guarded
     try:
         result = agent.run_conversation(question)
+        if args.case == "deny":
+            policy.assert_called_once()
+            assert policy.call_args.args[0] == "read_file"
+            deny.stop()
         elapsed = time.monotonic() - started
         stats = [s for c in clients for s in c.stats]
         chunks = [(t, x) for t, x in chunks if isinstance(x, str) and x.strip()]
-        passed = result.get("final_response", "").strip() == code
+        passed = (result.get("final_response") or "").strip() == code
+        if args.local_port and not passed:
+            reply = (result.get("final_response") or "").strip()
+            print(
+                "local response classification",
+                dict(
+                    length=len(reply),
+                    other_row=any(s in reply for s in ("A19", "C42")),
+                    pending="pending" in reply.lower(),
+                    gave_path=str(second) in reply,
+                    empty=not reply,
+                    code_prefix=reply.startswith(code[:1]),
+                ),
+                flush=True,
+            )
         print(
             json.dumps(
                 dict(
                     live=args.live,
+                    local=bool(args.local_port),
+                    case=args.case,
+                    contains_expected=code in (result.get("final_response") or ""),
                     matched=passed,
                     steps=len(history),
                     clients=len(clients),
@@ -196,12 +299,9 @@ def check():
             ),
             flush=True,
         )
-        assert passed and code in "".join(x for t, x in chunks) and len(history) == 3
-        assert [s["reused"] for s in stats if not s["correction"]] == [
-            False,
-            not args.fresh,
-            not args.fresh,
-        ]
+        assert passed and code in "".join(x for t, x in chunks) and len(history) == len(batches) + 1
+        assert [s["reused"] for s in stats] == [False] + [not args.fresh] * len(batches)
+        assert [s["proposals"] for s in stats] == list(map(len, batches)) + [0]
     finally:
         for c in clients:
             c.close()

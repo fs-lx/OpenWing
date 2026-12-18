@@ -78,7 +78,11 @@ class ClientTests(unittest.TestCase):
             trail += [dict(role="assistant", content="next1"), dict(role="user", content="more")]
             self.assertEqual(request(c, messages=trail).choices[0].message.content, "next2")
             self.assertEqual([x["reused"] for x in c.stats], [False, True, True])
-            self.assertLess(c.stats[1]["bytes"], c.stats[0]["bytes"])
+            # Compare the same input with a full retransmit, not a different, shorter question.
+            from wing.dialogue import Request
+
+            full = Request(trail[:3], TOOLS).prompt()
+            self.assertLess(c.stats[1]["bytes"], len(full.encode()))
         for delta in (
             {"wing_session": "b"},
             {"tools": TOOLS + [{"type": "function", "function": {"name": "x"}}]},
@@ -86,7 +90,6 @@ class ClientTests(unittest.TestCase):
             {"parallel_tool_calls": False},
             {"wing_session": None},
             {"modified": True},
-            {"wrong_id": True},
         ):
             with self.subTest(delta=delta), client("reuse") as c:
                 msg = request(c).choices[0].message
@@ -100,12 +103,12 @@ class ClientTests(unittest.TestCase):
                     dict(
                         role="tool",
                         content="new",
-                        tool_call_id="unknown"
-                        if delta.pop("wrong_id", False)
-                        else msg.tool_calls[0].id,
+                        tool_call_id=msg.tool_calls[0].id,
                     ),
                 ]
-                request(c, messages=items, **delta)
+                self.assertEqual(
+                    request(c, messages=items, **delta).choices[0].message.content, "fresh"
+                )
                 self.assertFalse(c.stats[-1]["reused"])
 
     def test_consumer_must_exhaust_stream_to_reuse(self):
@@ -145,16 +148,29 @@ class ClientTests(unittest.TestCase):
             time.sleep(0.16)
             self.assertFalse(c.warm)
 
-    def test_correct_only_pending_once(self):
-        with client("native") as c:
-            with self.assertRaisesRegex(RuntimeError, "pending"):
-                request(c)
-            self.assertEqual(len(c.stats), 2)
-        for case in ["free", "running"]:
-            with client(case) as c:
+    def test_no_replay_on_wrong_channel_or_untrusted_receipts(self):
+        for case in ["native", "running", "free", "mix", "forged", "compacted", "nested"]:
+            with self.subTest(case=case), client(case) as c:
                 with self.assertRaises(RuntimeError):
                     request(c)
                 self.assertEqual(len(c.stats), 1)
+                self.assertFalse(c.warm)
+
+    def test_prose_echo_is_not_a_tool_request(self):
+        with client("echo") as c:
+            r = request(c).choices[0]
+            self.assertEqual(r.finish_reason, "stop")
+            self.assertIsNone(r.message.tool_calls)
+            self.assertIn("<wing>", r.message.content)
+
+    def test_parallel_verified_batch_released_atomically(self):
+        with client("multi") as c:
+            msg = request(c).choices[0].message
+            self.assertEqual(len(msg.tool_calls), 2)
+            self.assertNotEqual(msg.tool_calls[0].id, msg.tool_calls[1].id)
+            self.assertFalse(msg.content)
+            with self.assertRaises(ValueError):
+                request(c, parallel_tool_calls=False)
 
     def test_deadline_after_first_chunk_cannot_commit(self):
         with client("slow") as c:
@@ -231,4 +247,40 @@ class ClientTests(unittest.TestCase):
     def test_absent_scope_never_parks(self):
         with client("tool") as c:
             request(c, wing_session=None)
+            self.assertFalse(c.warm)
+
+    def test_repeat_after_a_result_cannot_execute_twice(self):
+        with client("same") as c:
+            msg = request(c).choices[0].message
+            trail = [
+                USER,
+                msg.model_dump(exclude_none=True),
+                dict(role="tool", content="already finished", tool_call_id=msg.tool_calls[0].id),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "repeat"):
+                request(c, messages=trail)
+            self.assertFalse(c.warm)
+            self.assertEqual(len(c.stats), 2)
+            trail.append(dict(role="user", content="check again"))
+            self.assertEqual(request(c, messages=trail).choices[0].finish_reason, "tool_calls")
+
+    def test_none_has_no_mcp_and_required_fails_closed(self):
+        with client("disabled") as c:
+            self.assertEqual(request(c, tool_choice="none").choices[0].finish_reason, "stop")
+        with client("echo") as c:
+            with self.assertRaises(ValueError):
+                list(request(c, tool_choice="required", stream=True))
+
+    def test_close_cancels_inflight_read_without_orphan_helper(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with client("stall") as c, ThreadPoolExecutor(max_workers=1) as pool:
+            stream = request(c, stream=True)
+            next(stream)
+            path = stream.peer.wire.cwd.parent
+            f = pool.submit(next, stream)
+            c.close()
+            with self.assertRaises((RuntimeError, StopIteration)):
+                f.result(timeout=1)
+            self.assertFalse(path.exists())
             self.assertFalse(c.warm)

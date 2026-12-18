@@ -1,8 +1,10 @@
-"""OpenCode v2. No native tools, client file system, MCP or terminal."""
+"""OpenCode v2. Only the proposal MCP is allowed; no client filesystem or terminal."""
 
+import time
 from contextlib import AbstractContextManager
 
 from . import catalog
+from .actions import Batch
 from .wire import Failure, Wire
 
 
@@ -20,10 +22,6 @@ def option(data, key):
     ]
 
 
-class Pending(Failure):
-    """The only correctable error, before delivery or execution."""
-
-
 def reject(error):
     text = str(error).lower()
     if "provider.free-limit" in text or "free usage limit" in text:
@@ -34,8 +32,9 @@ def reject(error):
 
 
 class Peer(AbstractContextManager):
-    def __init__(self, argv, until, owner=None):
-        self.wire = Wire(argv)
+    def __init__(self, argv, until, owner=None, tools=None):
+        self.wire = Wire(argv, tools)
+        self.batch = None
         self.cwd = self.wire.cwd
         self.sid = None
         try:
@@ -48,7 +47,7 @@ class Peer(AbstractContextManager):
                 until,
                 protocolVersion=1,
                 clientCapabilities={},
-                clientInfo={"name": "openwing", "version": "0.1.0"},
+                clientInfo={"name": "openwing", "version": "0.2.0"},
             )
             if info.get("protocolVersion") != 1:
                 raise Failure("OpenWing: unsupported ACP")
@@ -107,6 +106,15 @@ class Peer(AbstractContextManager):
                 raise Failure("OpenWing: invalid session update")
             u = data["update"]
             kind = u.get("sessionUpdate")
+            meta = u.get("_meta") or {}
+            if (
+                not isinstance(meta, dict)
+                or "opencode/child-session" in meta
+                or "opencode/compaction" in meta
+            ):
+                raise Failure("OpenWing: unexpected child or compaction update")
+            if meta.get("opencode/retry"):
+                reject(meta["opencode/retry"])
             if kind == "agent_message_chunk" and method == "session/prompt":
                 c = u.get("content")
                 if (
@@ -115,15 +123,13 @@ class Peer(AbstractContextManager):
                     or not isinstance(c.get("text"), str)
                 ):
                     raise Failure("OpenWing: non-text reply")
-                yield c["text"]
+                # OpenCode may summarize the submission. It has no real tool result.
+                if not self.batch or not self.batch.calls:
+                    yield c["text"]
             elif kind in ("tool_call", "tool_call_update"):
-                if (
-                    kind == "tool_call"
-                    and u.get("status") == "pending"
-                    and method == "session/prompt"
-                ):
-                    raise Pending("OpenWing: native tool pending")
-                raise Failure("OpenWing: native tool blocked")
+                if not self.batch or method != "session/prompt":
+                    raise Failure("OpenWing: native tool blocked")
+                self.batch.event(u)
             elif kind == "config_option_update" and method == "session/prompt":
                 if u.get("configOptions") != self.config.get("configOptions"):
                     raise Failure("OpenWing: selection changed during prompt")
@@ -159,6 +165,14 @@ class Peer(AbstractContextManager):
 
     def ask(self, text, model, effort, until):
         self.select(model, effort, until)
+        if self.wire.channel:
+            ch = self.wire.channel
+            ready_by = min(until, time.monotonic() + 3)
+            while not ch.ready():
+                if time.monotonic() >= ready_by or self.wire.proc.poll() is not None:
+                    raise Failure("OpenWing: MCP catalog unavailable")
+                time.sleep(0.01)
+            self.batch = Batch(ch, self.sid)
         for item in self._rpc("session/prompt", until, prompt=[dict(type="text", text=text)]):
             if isinstance(item, str):
                 yield item
@@ -167,4 +181,7 @@ class Peer(AbstractContextManager):
                     raise Failure("OpenWing: incomplete turn")
                 if item.get("usage") is not None and not isinstance(item["usage"], dict):
                     raise Failure("OpenWing: invalid usage")
+                if self.batch:
+                    yield from self.batch.finish()
+                    self.batch = None
                 yield item.get("usage") or {}

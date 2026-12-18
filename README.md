@@ -27,6 +27,14 @@ Hermes 应显示一次 `read_file`，答案是 **B42，还差 5**。只有在 He
 
 **先看数据边界**：推理发生在远端，Hermes 提交的系统提示、记忆、消息、工具说明及结果都可能进入 OpenCode 历史及模型服务。仅处理允许发送的内容。免费额度和 [官方价格](https://opencode.ai/docs/console/models/) 随时可能变化；请遵守 [OpenCode 服务条款](https://opencode.ai/legal/terms-of-service)。[安全说明](SECURITY.md)
 
+## 工具调用（0.2.0）
+
+直接说「帮我查一下 orders.csv 里哪笔订单没付清」即可，不用教模型写标签。OpenCode 只看到本轮开放的 `hermes_` 函数，它们只提交请求，实际操作仍由 Hermes 审批、执行。普通回复、代码块、`<wing>` 和 JSON 都不再是执行指令。
+
+- 只有 OpenCode 的结构化事件和本轮私有 MCP 回执匹配、整批参数校验通过、正常收尾后，才交给 Hermes。`tool_choice=none` 不启动桥。不会为错误调用重放整个任务。
+- `Pending Hermes execution.` 表示提交，**不是执行成功**。OpenWing 忽略提交后的 OpenCode 总结，下一轮按调用 ID 回传 Hermes 的实际输出（包括拒绝）。每次提议可能额外消耗一次 OpenCode 总结推理。
+- `MCP catalog unavailable`：先确认使用受支持的 OpenCode 版本且可以启动本机 Python 子进程。`repeated action`：刚完成或被拒绝的同名同参数请求被再次提出，整批已拦截。先看 Hermes 的工具记录，不要盲目重试有副作用的操作。
+
 ## 从源码安装
 
 目标平台：Linux、Python 3.11+、OpenCode v2、支持进程内 `model-provider` 和 `ProviderProfile.create_client` 的 Hermes。验证版本为 OpenCode 2.5.1 与 Hermes Agent 1.0.2（757397c）；使用 Hermes 已有的 `openai`、`jsonschema`、`referencing`。`plugins.isolation` 需为 `in_process`。Windows 暂不支持。
@@ -49,6 +57,6 @@ hermes plugins doctor openwing --ci
 - 选模后才读取可用档位。请求不支持的档位时优先选不更高的档位，否则使用 CLI 默认值；`none` 不保证上游模型不思考。没有档位的模型不发送档位参数。
 - 若命令找不到，在启动 Hermes 的环境中将 `OPENWING_COMMAND` 设为可信 `opencode` 的绝对路径，不带参数。设 `OPENWING_REUSE=0` 关闭复用。
 - 免费额度耗尽时等待恢复。OpenWing 不会为限额错误重复请求或替换模型。Hermes 自身的重试、辅助任务与回退设置独立，可能另行产生费用。
-- 支持文本、流式回复、函数调用和用量统计；不转发私有思考文本，不支持图片、音频、任意采样控制或通用 OpenAI HTTP 服务。工具依靠模型按文本协议发出请求，格式错误时会拒绝，不能保证每个模型都能稳定调用。
+- 支持文本、流式回复、函数调用和用量统计；不转发私有思考文本，不支持图片、音频、任意采样控制或通用 OpenAI HTTP 服务。工具使用结构化调用，不支持原生函数调用的模型可能只回复文字；插件不会猜测文字是否表示执行意图。
 
 [设计、测试与复现](docs/verification.md) · [ACP](https://opencode.ai/docs/acp/) · [Hermes](https://hermes-agent.nousresearch.com/docs/)

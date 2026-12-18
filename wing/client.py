@@ -11,7 +11,7 @@ from typing import Any
 
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
-from .acp import Peer, Pending
+from .acp import Peer
 from .catalog import MODELS
 from .dialogue import Request
 from .lease import Slot, Stream, fingerprint
@@ -108,44 +108,31 @@ class Client(AbstractContextManager):
         p = None
         try:
             prior = self.slot.start(owner, key, req.history)
-            for attempt in range(2):
-                p = owner.peer = prior.peer if prior else Peer(self.argv, until, owner)
+            p = owner.peer = prior.peer if prior else Peer(self.argv, until, owner, req.tools)
+            if owner.cancelled.is_set():
+                raise Failure("OpenWing: interrupted")
+            answer = req.answer()
+            usage = None
+            text = req.prompt(prior.length if prior else 0)
+            record = dict(bytes=len(text.encode()), reused=bool(prior), proposals=0)
+            self.stats.append(record)
+            for part in p.ask(text, model, effort, until):
                 if owner.cancelled.is_set():
                     raise Failure("OpenWing: interrupted")
-                answer = req.answer()
-                usage = None
-                text = req.prompt(prior.length if prior else 0)
-                if attempt:
-                    text = (
-                        "Correction: do not attempt a native call. Write the remote request as ordinary text only. "
-                        + text
+                if isinstance(part, dict):
+                    usage = meter(part)
+                    continue
+                chunk = answer.feed(part)
+                if stream and chunk:
+                    yield ChatCompletionChunk(
+                        **meta,
+                        object="chat.completion.chunk",
+                        choices=[dict(index=0, delta=dict(content=chunk), finish_reason=None)],
                     )
-                self.stats.append(
-                    dict(bytes=len(text.encode()), reused=bool(prior), correction=bool(attempt))
-                )
-                try:
-                    for part in p.ask(text, model, effort, until):
-                        if owner.cancelled.is_set():
-                            raise Failure("OpenWing: interrupted")
-                        if isinstance(part, dict):
-                            usage = meter(part)
-                            continue
-                        chunk = answer.feed(part)
-                        if stream and chunk:
-                            yield ChatCompletionChunk(
-                                **meta,
-                                object="chat.completion.chunk",
-                                choices=[
-                                    dict(index=0, delta=dict(content=chunk), finish_reason=None)
-                                ],
-                            )
-                    break
-                except Pending:
-                    if attempt or answer.size or not req.tools or owner.cancelled.is_set():
-                        raise
-                    p.close()
-                    owner.peer = p = prior = None
             row = answer.finish()
+            if time.monotonic() >= until:
+                raise TimeoutError("OpenWing: ACP deadline")
+            record["proposals"] = len(row.get("tool_calls", []))
             calls = row.get("tool_calls", [])
             reason = "tool_calls" if calls else "stop"
             if stream:

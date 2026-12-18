@@ -8,6 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .bridge import Channel, closed_policy
 from .catalog import DEFAULT
 
 LIMIT = 4 << 20
@@ -39,7 +40,7 @@ def decode(raw):
 
 
 class Wire:
-    def __init__(self, argv):
+    def __init__(self, argv, tools=None):
         self._tmp = tempfile.TemporaryDirectory(prefix="openwing-")
         self.cwd = Path(self._tmp.name).resolve() / "workspace"
         try:
@@ -47,11 +48,9 @@ class Wire:
             # OpenCode v2 discovers AGENTS.md up the tree. Give it a project
             # boundary even when TMPDIR is inside a real project or home.
             (self.cwd / ".git").mkdir(mode=0o700)
-            policies = [
-                dict(action=k, resource="*", effect="deny")
-                for k in ("tool.use", "plugin.use", "mcp.use", "skill.use", "websearch.use")
-            ]
-            config = dict(model=DEFAULT, policies=policies, compaction={"auto": False})
+            self.channel = Channel(self.cwd.parent, tools) if tools else None
+            rules = self.channel.config() if self.channel else closed_policy()
+            config = dict(model=DEFAULT, compaction={"auto": False}, **rules)
             (self.cwd / "opencode.json").write_text(encode(config), encoding="utf-8")
             env = {
                 k: os.environ[k]

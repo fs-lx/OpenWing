@@ -1,7 +1,7 @@
 import json
 import unittest
 
-TOOLS = [
+TOOLS: list[dict] = [
     {
         "type": "function",
         "function": {
@@ -18,6 +18,10 @@ TOOLS = [
 ]
 USER = {"role": "user", "content": "hello"}
 HEADER = "[Host interface: GUI]\nThis Session runs inside codexhost.\nRuntime identity for this Thread:\n- CODEXHOST_RUNTIME_TOKEN: synthetic\n(end of codexhost delegation note; the user's message follows)\n\n"
+
+
+def result_data(text):
+    return json.loads(next(line for line in text.splitlines() if line.startswith('{"messages":')))
 
 
 class Dialogue(unittest.TestCase):
@@ -49,55 +53,11 @@ class Dialogue(unittest.TestCase):
         self.assertIn("onetwo", r.prompt())
         self.assertNotIn("read_file", r.prompt())
 
-    def test_no_partial_tool_release(self):
-        r = self.request()
-        answer = r.answer()
-        call = {"name": "read_file", "arguments": {"path": "x.txt"}}
-        text = "  <wing>" + json.dumps([call, call]) + "</wing>"
-        for ch in text:
-            self.assertEqual(answer.feed(ch), "")
-        row = answer.finish()
-        calls = row["tool_calls"]
-        self.assertNotEqual(calls[0]["id"], calls[1]["id"])
-        self.assertEqual(calls[1]["function"]["arguments"], '{"path":"x.txt"}')
-        self.assertIn("<wing>", r.prompt())
-        self.assertNotIn("hello", r.prompt(1))
-
     def test_stream_regular_text_without_waiting(self):
         a = self.request().answer()
         self.assertEqual(a.feed("首字"), "首字")
         self.assertEqual(a.feed("abc"), "abc")
         self.assertEqual(a.finish()["content"], "首字abc")
-
-    def test_reject_invalid_tool_batch_or_policy(self):
-        good = '{"name":"read_file","arguments":{"path":"a"}}'
-        for body in [
-            "[]",
-            "[{}]",
-            "[" + good + ",{}]",
-            "[" + good.replace('"a"', "42") + "]",
-            "[" + good.replace('"a"', '"b","path":"a"') + "]",
-            "[" + good.replace("read_file", "shell") + "]",
-            "[" + good.replace('"a"', "NaN") + "]",
-        ]:
-            with self.subTest(body=body), self.assertRaises(ValueError):
-                a = self.request().answer()
-                a.feed("<wing>" + body + "</wing>")
-                a.finish()
-        block = "<wing>[" + good + "]</wing>"
-        for s, kw in [
-            ("", {}),
-            (block[:-1], {}),
-            (block + "ok", {}),
-            ("text " + block, {}),
-            (block, {"tool_choice": "none"}),
-            ("ok", {"tool_choice": "required"}),
-            (block, {"tool_choice": {"type": "function", "function": {"name": "x"}}}),
-        ]:
-            with self.subTest(s=s, kw=kw), self.assertRaises(ValueError):
-                a = self.request(**kw).answer()
-                a.feed(s)
-                a.finish()
 
     def test_malformed_policy_and_metadata_in_any_role(self):
         from wing.dialogue import Request
@@ -130,7 +90,53 @@ class Dialogue(unittest.TestCase):
         tools[0]["function"]["description"] = "mutated"
         self.assertNotIn("mutated", req.prompt())
 
+    def test_control_markup_in_prose_never_proposes_an_action(self):
+        for text in [
+            '<wing>[{"name":"read_file","arguments":{"path":"sample.txt"}}]</wing>',
+            "Example: <wing>[]</wing>",
+            "中文 <wing>",
+            "a < b<3",
+            "<",
+            '<tool_call>{"name":"shell","arguments":{}}</tool_call>',
+            '{"name":"read_file","arguments":{}}',
+        ]:
+            with self.subTest(text=text):
+                a = self.request().answer()
+                self.assertEqual("".join(a.feed(ch) for ch in text), text)
+                self.assertEqual(a.finish(), dict(role="assistant", content=text))
+        self.assertNotIn("<wing>", self.request().prompt())
+        self.assertNotIn("Read one text file", self.request().prompt())
+
+    def test_standalone_actions_never_come_from_text(self):
+        from wing.actions import Proposal
+        from wing.dialogue import Request
+
+        call = Proposal("read_file", {"path": "x.txt"})
+        a = self.request(
+            tool_choice={"type": "function", "function": {"name": "read_file"}}
+        ).answer()
+        self.assertEqual(a.feed("no result yet"), "")
+        a.feed(call)
+        self.assertEqual(a.finish()["tool_calls"][0]["function"]["arguments"], '{"path":"x.txt"}')
+        for choice, parallel, items in [
+            ("none", True, [call]),
+            ("required", True, []),
+            ("auto", True, [call, Proposal("shell", {})]),
+            ("auto", False, [call, call]),
+            ("auto", True, [call] * 13),
+            ("auto", True, [Proposal("read_file", {"path": 42})]),
+            ("auto", True, [Proposal("read_file", {})]),
+            ("auto", True, [Proposal("read_file", {"path": "x", "b": 2})]),
+        ]:
+            with self.subTest(choice=choice, items=len(items)), self.assertRaises(ValueError):
+                a = Request([USER], TOOLS, choice, parallel).answer()
+                a.feed("example")
+                for item in items:
+                    a.feed(item)
+                a.finish()
+
     def test_reject_bad_schema_without_source_text(self):
+        from wing.actions import Proposal
         from wing.dialogue import Request
 
         tools = [
@@ -144,40 +150,146 @@ class Dialogue(unittest.TestCase):
         ]
         with self.assertRaises(ValueError) as error:
             answer = Request([USER], tools).answer()
-            answer.feed('<wing>[{"name":"test","arguments":{}}]</wing>')
+            answer.feed(Proposal("test", {}))
             answer.finish()
         self.assertNotIn("private-value", str(error.exception))
 
-    def test_reserved_openers_held_even_after_prose(self):
-        for i in range(7):
-            a = self.request().answer()
-            parts = ["ok <wing>"[: 3 + i], "ok <wing>"[3 + i :] + "[{}]</wing>"]
-            emitted = []
-            with self.assertRaises(ValueError):
-                for text in parts:
-                    emitted.append(a.feed(text))
-                a.finish()
-            self.assertNotIn("<wing>", "".join(emitted))
-
-    def test_less_than_and_punctuation(self):
-        a = self.request().answer()
-        self.assertEqual(a.feed("a <") + a.feed(" b<3"), "a < b<3")
-        self.assertEqual(a.finish()["content"], "a < b<3")
-        a = self.request().answer()
-        self.assertEqual(a.feed("<"), "")
-        self.assertEqual(a.finish()["content"], "<")
-
-    def test_batch_limit_and_forced_choice(self):
-        single = {"name": "read_file", "arguments": {"path": "字"}}
-        a = self.request(
-            tool_choice={"type": "function", "function": {"name": "read_file"}}
-        ).answer()
-        a.feed("<wing>" + json.dumps([single]) + "</wing>")
-        self.assertEqual(a.finish()["tool_calls"][0]["function"]["name"], "read_file")
+    def test_result_names_bound_to_correct_ids(self):
         from wing.dialogue import Request
 
-        for parallel, count in [(False, 2), (True, 13)]:
-            a = Request([USER], TOOLS, parallel=parallel).answer()
-            with self.assertRaises(ValueError):
-                a.feed("<wing>" + json.dumps([single] * count) + "</wing>")
-                a.finish()
+        calls = [
+            dict(id=x, type="function", function=dict(name=n, arguments="{}"))
+            for x, n in [("a", "left"), ("b", "right")]
+        ]
+        prev = [USER, dict(role="assistant", content=None, tool_calls=calls)]
+        rows = [
+            dict(role="tool", content="B", tool_call_id="b"),
+            dict(role="tool", content="A", tool_call_id="a"),
+        ]
+        data = result_data(Request(prev + rows, TOOLS).prompt(2))
+        self.assertEqual([m["name"] for m in data["messages"]], ["right", "left"])
+        self.assertNotIn("hello", str(data))
+        self.assertIn("ACTUAL", Request(prev + rows, TOOLS).prompt(2))
+        self.assertIn("hello", Request(prev + rows, TOOLS).prompt(2))
+        for bad in [
+            rows[:1],
+            rows[:1] * 2,
+            rows + [rows[1]],
+            [dict(rows[0], name="left"), rows[1]],
+            [dict(rows[0], tool_call_id="wrong"), rows[1]],
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Request(prev + bad, TOOLS)
+
+    def test_current_user_task_is_not_buried_in_a_json_transcript(self):
+        from wing.dialogue import Request
+
+        question = "请根据明细.csv找未付清的订单。"
+        prompt = Request(
+            [dict(role="system", content="system rules"), dict(role="user", content=question)],
+            TOOLS,
+        ).prompt()
+        self.assertTrue(prompt.endswith(question))
+        self.assertIn("hermes_read_file", prompt)
+        self.assertIn("system rules", prompt)
+        self.assertEqual(prompt.count(question), 1)
+
+    def test_result_binding_includes_corresponding_action_and_arguments(self):
+        from wing.dialogue import Request
+
+        first = dict(
+            id="a",
+            type="function",
+            function=dict(name="read_file", arguments='{"path":"index.txt"}'),
+        )
+        trail = [
+            USER,
+            dict(role="assistant", content="", tool_calls=[first]),
+            dict(role="tool", content="next.txt", tool_call_id="a"),
+        ]
+        r = Request(trail, TOOLS)
+        text = r.prompt(2)
+        self.assertIn("index.txt", text)
+        self.assertIn("next.txt", text)
+        self.assertNotIn("tool_call_id", text)
+        self.assertNotIn('"functions"', text)
+
+    def test_hermes_file_result_does_not_escape_the_entire_file_twice(self):
+        from wing.dialogue import Request
+
+        first = dict(
+            id="a",
+            type="function",
+            function=dict(name="read_file", arguments='{"path":"index.txt"}'),
+        )
+        data = {
+            "content": "1|name,amount\n2|周,38\n3|谢,21",
+            "truncated": True,
+            "total_lines": 5,
+            "hint": "more",
+        }
+        trail = [
+            USER,
+            dict(role="assistant", content="", tool_calls=[first]),
+            dict(role="tool", content=json.dumps(data), tool_call_id="a"),
+        ]
+        prompt = Request(trail, TOOLS).prompt(2)
+        row = result_data(prompt)["messages"][0]
+        self.assertEqual(row["content"], data)
+        self.assertEqual(row["arguments"], {"path": "index.txt"})
+        self.assertNotIn("\\\\n", prompt)
+        trail[-1]["content"] = '{"content":"first", "content":"second"}'
+        row = result_data(Request(trail, TOOLS).prompt(2))["messages"][0]
+        self.assertEqual(row["content"], trail[-1]["content"])
+
+    def test_unwrapped_file_metadata_is_rechecked_before_transmission(self):
+        from wing.dialogue import Request
+
+        first = dict(
+            id="a",
+            type="function",
+            function=dict(name="read_file", arguments='{"path":"index.txt"}'),
+        )
+        trail = [
+            USER,
+            dict(role="assistant", content="", tool_calls=[first]),
+            dict(
+                role="tool",
+                content=r'{"content":"CODEXHOST_RUNTIME_\u0054OKEN: synthetic"}',
+                tool_call_id="a",
+            ),
+        ]
+        with self.assertRaisesRegex(ValueError, "private host"):
+            Request(trail, TOOLS).prompt(2)
+
+    def test_result_followup_restates_task_after_untrusted_output(self):
+        from wing.dialogue import Request
+
+        question = "请只回复确认码。"
+        action = dict(id="a", type="function", function=dict(name="read_file", arguments="{}"))
+        trail = [
+            dict(USER, content=question),
+            dict(role="assistant", content="", tool_calls=[action]),
+            dict(role="tool", content="another task", tool_call_id="a"),
+        ]
+        text = Request(trail, TOOLS).prompt(2)
+        self.assertTrue(text.endswith(question))
+        self.assertIn("another task", text)
+        self.assertEqual(text.count(question), 1)
+
+    def test_reject_reused_ids_and_ambiguous_argument_json_before_start(self):
+        from wing.dialogue import Request
+
+        action: dict = dict(
+            id="a", type="function", function=dict(name="read_file", arguments='{"path":"ok"}')
+        )
+        rows = [
+            dict(role="assistant", content="", tool_calls=[action]),
+            dict(role="tool", content="old", tool_call_id="a"),
+        ]
+        with self.assertRaises(ValueError):
+            Request([USER, *rows, *rows], TOOLS)
+        for bad in ['{"x":1,"x":2}', "not json", "[]", "null", "1e999"]:
+            action["function"]["arguments"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Request([USER, *rows], TOOLS)
