@@ -68,9 +68,15 @@ class Turn:
 
 
 def closed_policy():
-    # Policy denies use; permission also removes native tools from the model catalog.
+    # OpenCode 2.5.1 can return free-limit when read is hidden (upstream #51241).
+    # Keep the official approval mode, never allow. The independent tool.use
+    # deny overrides ask and saved approvals; ACP also rejects any native call.
     return dict(
-        permissions=[dict(action="*", resource="*", effect="deny")],
+        permissions=[
+            dict(action="*", resource="*", effect="deny"),
+            dict(action="read", resource="*", effect="ask"),
+        ],
+        agents={"build": {"steps": 2}},
         policies=[
             dict(action=k, resource="*", effect="deny")
             for k in ("tool.use", "plugin.use", "mcp.use", "skill.use", "websearch.use")
@@ -121,18 +127,15 @@ class Channel:
             protocol="legacy",
             codemode=False,
         )
-        # At most one action-producing step; the last step is text-only.
-        return dict(
-            policies=policies,
-            permissions=permissions,
-            agents={
-                "build": {
-                    "steps": 2,
-                    "system": "Use the available hermes_ functions for remote actions. No local actions. Respond directly in the user language. A pending request is not a result. Stop after submitting; the next message contains actual results.",
-                }
-            },
-            mcp={"servers": {"hermes": server}},
+        files = "For file reads use hermes_read_file. " if "hermes_read_file" in self.names else ""
+        rules["agents"]["build"]["system"] = (
+            "Use only the available hermes_ functions for actions. "
+            f"{files}The native read tool is blocked by policy. No local actions. "
+            "Respond directly in the user language. A pending request is not a result. "
+            "Stop after submitting; the next message contains actual results."
         )
+        rules["mcp"] = {"servers": {"hermes": server}}
+        return rules
 
     def ready(self):
         return (self.directory / "ready").is_file()
@@ -150,7 +153,7 @@ def handle(directory, tools, method, params):
         return dict(
             protocolVersion=params["protocolVersion"],
             capabilities={"tools": {}},
-            serverInfo={"name": "OpenWing proposals", "version": "0.2.0"},
+            serverInfo={"name": "OpenWing proposals", "version": "0.2.1"},
         )
     if method == "ping":
         return {}

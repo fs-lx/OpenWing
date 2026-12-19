@@ -17,6 +17,34 @@ class Bridge(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
 
+    def test_read_requires_approval_but_policy_never_grants_native_access(self):
+        from wing.bridge import Channel, closed_policy
+
+        with_tools = Channel(self.home, Request([USER], TOOLS).tools).config()
+        for config in (closed_policy(), with_tools):
+            with self.subTest(mcp="mcp" in config):
+                permissions = [
+                    dict(action="*", resource="*", effect="deny"),
+                    dict(action="read", resource="*", effect="ask"),
+                ]
+                rules = [dict(action="tool.use", resource="*", effect="deny")]
+                if "mcp" in config:
+                    name = "hermes_read_file"
+                    permissions.append(dict(action=name, resource="*", effect="allow"))
+                    rules.append(dict(action="tool.use", resource=name + ":*", effect="allow"))
+                    self.assertIn("native read", config["agents"]["build"]["system"])
+                    self.assertIn(name, config["agents"]["build"]["system"])
+                self.assertEqual(config["permissions"], permissions)
+                self.assertEqual(
+                    [r for r in config["policies"] if r["action"] == "tool.use"], rules
+                )
+
+    def test_no_suggestion_of_a_file_tool_that_was_not_offered(self):
+        from wing.bridge import Channel
+
+        config = Channel(self.home, {"clock": {}}).config()
+        self.assertNotIn("hermes_read_file", config["agents"]["build"]["system"])
+
     def test_stdio_proposal_only(self):
         from wing import bridge
 

@@ -8,9 +8,9 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from .actions import Proposal
+from .actions import Proposal, RejectedAction
 from .bridge import PREFIX, label
-from .wire import Failure, decode, encode
+from .wire import decode, encode
 
 END = "(end of codexhost delegation note; the user's message follows)"
 PRIVATE = re.compile(
@@ -247,15 +247,17 @@ class Answer:
     def finish(self):
         text = "".join(self.parts)
         if not self.actions:
-            if not text.strip() or self.request.choice == "required":
-                raise ValueError("OpenWing: missing text or required tool")
+            if self.request.choice == "required":
+                raise RejectedAction("OpenWing: missing required tool")
+            if not text.strip():
+                raise ValueError("OpenWing: missing text")
             return dict(role="assistant", content=text)
         if len(self.actions) > (12 if self.request.parallel else 1):
-            raise ValueError("OpenWing: too many proposals")
+            raise RejectedAction("OpenWing: too many proposals")
         try:
             calls = [self._call(item) for item in self.actions]
         except (ValueError, TypeError, KeyError, RecursionError, Unresolvable):
-            raise ValueError("OpenWing: invalid action batch") from None
+            raise RejectedAction("OpenWing: invalid action batch") from None
         # Do not turn a repeated model submission into a second side effect.
         # An intervening user request or different tool step ends this guard.
         rows = self.request.history
@@ -269,7 +271,7 @@ class Answer:
                     args = decode(args)
                 prior.add((func["name"], encode(args)))
             if any((x["function"]["name"], x["function"]["arguments"]) in prior for x in calls):
-                raise Failure(
+                raise RejectedAction(
                     "OpenWing: repeated action after a returned result; review before requesting again"
                 )
         return dict(role="assistant", content=text, tool_calls=calls)

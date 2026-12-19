@@ -108,7 +108,7 @@ class Dialogue(unittest.TestCase):
         self.assertNotIn("Read one text file", self.request().prompt())
 
     def test_standalone_actions_never_come_from_text(self):
-        from wing.actions import Proposal
+        from wing.actions import Proposal, RejectedAction
         from wing.dialogue import Request
 
         call = Proposal("read_file", {"path": "x.txt"})
@@ -128,7 +128,7 @@ class Dialogue(unittest.TestCase):
             ("auto", True, [Proposal("read_file", {})]),
             ("auto", True, [Proposal("read_file", {"path": "x", "b": 2})]),
         ]:
-            with self.subTest(choice=choice, items=len(items)), self.assertRaises(ValueError):
+            with self.subTest(choice=choice, items=len(items)), self.assertRaises(RejectedAction):
                 a = Request([USER], TOOLS, choice, parallel).answer()
                 a.feed("example")
                 for item in items:
@@ -136,7 +136,7 @@ class Dialogue(unittest.TestCase):
                 a.finish()
 
     def test_reject_bad_schema_without_source_text(self):
-        from wing.actions import Proposal
+        from wing.actions import Proposal, RejectedAction
         from wing.dialogue import Request
 
         tools = [
@@ -148,7 +148,7 @@ class Dialogue(unittest.TestCase):
                 },
             }
         ]
-        with self.assertRaises(ValueError) as error:
+        with self.assertRaises(RejectedAction) as error:
             answer = Request([USER], tools).answer()
             answer.feed(Proposal("test", {}))
             answer.finish()

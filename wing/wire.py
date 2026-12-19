@@ -50,7 +50,10 @@ class Wire:
             (self.cwd / ".git").mkdir(mode=0o700)
             self.channel = Channel(self.cwd.parent, tools) if tools else None
             rules = self.channel.config() if self.channel else closed_policy()
-            config = dict(model=DEFAULT, compaction={"auto": False}, **rules)
+            # The temporary ACP session is not the user's conversation. Hermes
+            # owns its title; a second model request here only spends allowance.
+            agents = {**rules.pop("agents", {}), "title": {"disabled": True}}
+            config = dict(model=DEFAULT, compaction={"auto": False}, agents=agents, **rules)
             (self.cwd / "opencode.json").write_text(encode(config), encoding="utf-8")
             env = {
                 k: os.environ[k]

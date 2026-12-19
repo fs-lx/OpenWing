@@ -1,10 +1,11 @@
 """OpenCode v2. Only the proposal MCP is allowed; no client filesystem or terminal."""
 
+import re
 import time
 from contextlib import AbstractContextManager
 
 from . import catalog
-from .actions import Batch
+from .actions import Batch, RejectedAction
 from .wire import Failure, Wire
 
 
@@ -22,12 +23,50 @@ def option(data, key):
     ]
 
 
+class RateLimited(Failure):
+    """Safe 429 for Hermes. Never expose raw diagnostics or response headers."""
+
+    status_code = 429
+
+    def __init__(self, free, delay_ms):
+        reason = (
+            "free allowance limit on this request (provider.free-limit); account quota unknown"
+            if free
+            else "rate limit on this request"
+        )
+        self.body = {}
+        hint = "wait before trying again"
+        # Drop bogus durations rather than publishing a misleading earlier time.
+        if type(delay_ms) is int and 0 < delay_ms <= 366 * 86_400_000:
+            seconds = (delay_ms + 999) // 1000
+            self.body["retry_after"] = seconds
+            hint = f"suggested wait: {seconds}s (not a guaranteed reset)"
+        super().__init__(f"OpenWing: OpenCode {reason} (429); {hint}")
+
+
 def reject(error):
-    text = str(error).lower()
-    if "provider.free-limit" in text or "free usage limit" in text:
-        raise Failure("OpenWing: OpenCode free allowance exhausted (429); wait for reset")
-    if "429" in text or "rate limit" in text:
-        raise Failure("OpenWing: OpenCode rate limit (429)")
+    # RPC failure: data.errorName. Retry notification: error.type. Do not
+    # search serialized bodies: an unrelated retryAfterMs can contain "429".
+    outer = error if isinstance(error, dict) else {}
+    detail = outer.get("data") or outer.get("error")
+    info = detail if isinstance(detail, dict) else outer
+    kind = info.get("errorName") or info.get("type")
+    status = info.get("status", outer.get("status"))
+    message = info.get("message") or outer.get("message")
+    text = message.lower() if isinstance(message, str) else ""
+    if status in (None, 429, "429"):
+        free = kind == "provider.free-limit" or bool(
+            re.search(r"\b(?:free usage limit|provider\.free-limit)\b", text)
+        )
+        if (
+            free
+            or status is not None
+            or kind == "provider.rate-limit"
+            or outer.get("code") == 429
+            or re.search(r"\b(?:rate limit|provider\.rate-limit)\b|^429\b", text)
+            or re.search(r"\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:\s+code)?:?)\s+429\b", text)
+        ):
+            raise RateLimited(free, info.get("retryAfterMs"))
     raise Failure("OpenWing: ACP rejected request")
 
 
@@ -47,7 +86,7 @@ class Peer(AbstractContextManager):
                 until,
                 protocolVersion=1,
                 clientCapabilities={},
-                clientInfo={"name": "openwing", "version": "0.2.0"},
+                clientInfo={"name": "openwing", "version": "0.2.1"},
             )
             if info.get("protocolVersion") != 1:
                 raise Failure("OpenWing: unsupported ACP")
@@ -94,7 +133,7 @@ class Peer(AbstractContextManager):
                     else {"error": {"code": -32601, "message": "Denied"}}
                 )
                 self.wire.send(dict(id=msg["id"], **reply), until)
-                raise Failure("OpenWing: server request denied")
+                raise RejectedAction("OpenWing: server request denied")
             if msg["method"] != "session/update":
                 continue
             data = msg.get("params")
@@ -112,7 +151,7 @@ class Peer(AbstractContextManager):
                 or "opencode/child-session" in meta
                 or "opencode/compaction" in meta
             ):
-                raise Failure("OpenWing: unexpected child or compaction update")
+                raise RejectedAction("OpenWing: unexpected child or compaction update")
             if meta.get("opencode/retry"):
                 reject(meta["opencode/retry"])
             if kind == "agent_message_chunk" and method == "session/prompt":
@@ -127,12 +166,14 @@ class Peer(AbstractContextManager):
                 if not self.batch or not self.batch.calls:
                     yield c["text"]
             elif kind in ("tool_call", "tool_call_update"):
+                if u.get("name") == "read":
+                    raise RejectedAction("OpenWing: native read blocked; no Hermes action released")
                 if not self.batch or method != "session/prompt":
-                    raise Failure("OpenWing: native tool blocked")
+                    raise RejectedAction("OpenWing: native tool blocked")
                 self.batch.event(u)
             elif kind == "config_option_update" and method == "session/prompt":
                 if u.get("configOptions") != self.config.get("configOptions"):
-                    raise Failure("OpenWing: selection changed during prompt")
+                    raise RejectedAction("OpenWing: selection changed during prompt")
             elif kind not in (
                 "usage_update",
                 "agent_thought_chunk",
@@ -178,7 +219,7 @@ class Peer(AbstractContextManager):
                 yield item
             else:
                 if item.get("stopReason") != "end_turn":
-                    raise Failure("OpenWing: incomplete turn")
+                    raise RejectedAction("OpenWing: incomplete turn")
                 if item.get("usage") is not None and not isinstance(item["usage"], dict):
                     raise Failure("OpenWing: invalid usage")
                 if self.batch:

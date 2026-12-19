@@ -66,3 +66,75 @@ class Exchange(unittest.TestCase):
         with peer("timeout") as p:
             with self.assertRaises(TimeoutError):
                 list(p.ask("hello", catalog.DEFAULT, "low", time.monotonic() + 0.15))
+
+    def test_limit_hints_are_safe_and_rounded_up(self):
+        from wing.acp import RateLimited, reject
+
+        for error, seconds, label in [
+            ({"data": {"errorName": "provider.free-limit", "retryAfterMs": 1234}}, 2, "free"),
+            ({"message": "provider.free-limit"}, None, "free"),
+            ({"code": 429, "message": "slow down"}, None, "rate limit"),
+            ({"data": {"status": 429, "retryAfterMs": 42000}}, 42, "rate limit"),
+            ({"error": {"type": "provider.rate-limit", "retryAfterMs": 90}}, 1, "rate limit"),
+            ({"message": "Free usage limit reached"}, None, "free"),
+        ]:
+            with self.subTest(error=error):
+                with self.assertRaises(RateLimited) as caught:
+                    reject({**error, "response": {"body": "private diagnostic"}})
+                exc = caught.exception
+                self.assertEqual(exc.status_code, 429)
+                self.assertEqual(exc.body.get("retry_after"), seconds)
+                self.assertIn(label, str(exc))
+                self.assertNotIn("private", str(exc) + str(exc.body))
+
+    def test_free_limit_is_not_proof_of_account_exhaustion(self):
+        from wing.acp import RateLimited, reject
+
+        with self.assertRaises(RateLimited) as caught:
+            reject({"data": {"errorName": "provider.free-limit", "status": 429}})
+        text = str(caught.exception)
+        self.assertIn("provider.free-limit", text)
+        self.assertIn("this request", text)
+        self.assertNotIn("exhausted", text)
+        self.assertNotIn("reset", text)
+        self.assertEqual(caught.exception.body, {})
+
+    def test_message_only_http_429(self):
+        from wing.acp import RateLimited, reject
+
+        for message in (
+            "Request failed with status code 429",
+            "Upstream returned status: 429 Too Many Requests",
+            "HTTP/1.1 429 Too Many Requests",
+            "HTTP/2 429",
+            "HTTP 429: slow down",
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(RateLimited) as caught:
+                    reject({"message": message + " (private diagnostic)"})
+                self.assertNotIn("private", str(caught.exception))
+                self.assertNotIn("provider.free-limit", str(caught.exception))
+                self.assertEqual(caught.exception.body, {})
+
+    def test_malformed_hints_or_unrelated_numbers_are_not_quota_signals(self):
+        from wing.acp import RateLimited, reject
+
+        for invalid in [-1, 0, True, "7", 1.5, 10**60]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(RateLimited) as caught:
+                    reject({"data": {"type": "provider.free-limit", "retryAfterMs": invalid}})
+                self.assertNotIn("retry_after", caught.exception.body)
+        for error in [
+            {"data": {"status": 500, "retryAfterMs": 4290}},
+            {"code": -32602, "message": "argument 429 invalid"},
+            {"message": "request id 429"},
+            {"message": "Request failed with status code 4290"},
+            {"message": "HTTP/2 4291"},
+            {"message": "Request failed with status code 429", "data": {"status": 503}},
+            {"message": "validation error", "data": {"retryAfterMs": 429}},
+            {"message": "free usage limit", "data": {"status": 400}},
+            {"code": -32429, "message": "request 429318"},
+            {"error": {"response": {"body": "provider.free-limit"}, "status": 400}},
+        ]:
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, "ACP rejected"):
+                reject(error)

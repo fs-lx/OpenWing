@@ -84,7 +84,19 @@ def check():
     )
     parser.add_argument(
         "--case",
-        choices=("pair", "invoice", "echo", "read", "deny", "dispatch", "parallel"),
+        choices=(
+            "pair",
+            "invoice",
+            "echo",
+            "read",
+            "deny",
+            "dispatch",
+            "parallel",
+            "free",
+            "repeat",
+            "invalid",
+            "native-read",
+        ),
         default="pair",
     )
     group.add_argument(
@@ -92,8 +104,28 @@ def check():
     )
     parser.add_argument("--fresh", action="store_true")
     args = parser.parse_args()
-    if args.case == "deny" and (args.local_port or args.live):
-        parser.error("the policy denial fixture is offline only")
+    blocked = {"invalid": "invalid action batch", "native-read": "native read blocked"}
+    refusal = args.case in ("free", "repeat") or args.case in blocked
+    if (args.case == "deny" or refusal) and (args.local_port or args.live):
+        parser.error("refusal fixtures are offline only")
+    if refusal:
+        import importlib
+
+        from agent.error_classifier import classify_api_error
+
+        acp = importlib.import_module(type(profile).__module__ + ".wing.acp")
+        classify = profile.classify_api_error
+        assert callable(classify) and classify(RuntimeError("unrelated 429")) is None
+        for error, category in [
+            (acp.RateLimited(True, None), "rate_limit"),
+            (acp.RateLimited(False, 87000), "rate_limit"),
+            (acp.RejectedAction("invalid receipt"), "format_error"),
+        ]:
+            verdict = classify_api_error(error, provider="openwing", model=model)
+            assert verdict.reason.value == category and not verdict.retryable
+            assert not verdict.should_fallback and not verdict.should_rotate_credential
+            assert verdict.error_context["hook_declines_rotation"]
+            assert verdict.error_context["hook_declines_fallback"]
     if args.fresh:
         os.environ["OPENWING_REUSE"] = "0"
     if args.local_port:
@@ -105,7 +137,7 @@ def check():
 
         catalog = importlib.import_module(type(profile).__module__ + ".wing.catalog")
         catalog.MODELS[model] = ("low",)
-    elif not args.live and args.case not in ("pair", "deny", "parallel"):
+    elif not args.live and not refusal and args.case not in ("pair", "deny", "parallel"):
         parser.error("other cases require --local-port or --live")
     import secrets
     import time
@@ -120,7 +152,7 @@ def check():
     question = f"Read the index file {first}, then read the file whose path is written inside it. Reply with just the code from the second file."
     system = "Answer the user directly. Use the available remote functions for actions."
     paths = [first, second]
-    if args.case == "read":
+    if args.case == "read" or refusal:
         paths = [first]
         first.write_text(code)
         question = f"Read the file {first} and reply with only the code inside it."
@@ -198,7 +230,11 @@ def check():
             ]
         elif not args.live:
             self.argv = [sys.executable, str(ROOT / "tests" / "peer.py"), args.case]
-        assert len(history) <= len(batches) and kw["model"] == model and kw.get("stream")
+        if refusal:
+            assert len(history) < 4, "offline retry ceiling"
+        else:
+            assert len(history) <= len(batches)
+        assert kw["model"] == model and kw.get("stream")
         assert kw["tools"] == [tool]
         msgs = kw["messages"]
         print(
@@ -214,7 +250,8 @@ def check():
         )
         assert kw.get("reasoning_effort") == "low" and kw.get("wing_session")
         roles = ["system", "user"]
-        for group in batches[: len(history)]:
+        completed = [] if args.case == "free" or args.case in blocked else batches[: len(history)]
+        for group in completed:
             roles.extend(["assistant"] + ["tool"] * len(group))
         assert [m["role"] for m in msgs] == roles
         assert msgs[0]["content"] == system and msgs[1]["content"] == question
@@ -222,7 +259,7 @@ def check():
         assert args.case != "pair" or str(second) not in question
         cursor = 2
         pending = dict(zip(map(str, paths), expected, strict=True))
-        for group in batches[: len(history)]:
+        for group in completed:
             calls = msgs[cursor]["tool_calls"]
             cursor += 1
             for call, path in zip(calls, group, strict=True):
@@ -248,6 +285,7 @@ def check():
 
     client_type.create = guarded
     try:
+        before = time.time()
         result = agent.run_conversation(question)
         if args.case == "deny":
             policy.assert_called_once()
@@ -299,6 +337,26 @@ def check():
             ),
             flush=True,
         )
+        if args.case in blocked:
+            assert len(history) == len(stats) == 1, "Hermes replayed a blocked action"
+            assert not stats[0]["proposals"] and not chunks and not passed
+            assert blocked[args.case] in str(result) and not result["failure_retryable"]
+            print("verified: blocked action, zero dispatches, no retry")
+            return
+        if args.case == "repeat":
+            assert len(history) == len(stats) == 2, "Hermes retried a repeated action"
+            assert [s["proposals"] for s in stats] == [1, 0] and not chunks and not passed
+            assert "repeated action" in str(result) and not result["failure_retryable"]
+            print("verified: repeated action refused, no further request")
+            return
+        if args.case == "free":
+            assert len(history) == len(stats) == 1, "Hermes replayed a quota refusal"
+            assert not stats[0]["proposals"] and not chunks and not passed
+            assert "free allowance" in str(result) and "do not leak" not in str(result)
+            assert result["failure_reason"] == "rate_limit" and not result["failure_retryable"]
+            assert before + 2 <= result["failure_resets_at"] <= time.time() + 2
+            print("verified: 429 stopped after one request, retry hint preserved")
+            return
         assert passed and code in "".join(x for t, x in chunks) and len(history) == len(batches) + 1
         assert [s["reused"] for s in stats] == [False] + [not args.fresh] * len(batches)
         assert [s["proposals"] for s in stats] == list(map(len, batches)) + [0]

@@ -102,8 +102,10 @@ for line in sys.stdin:
             assert Path(".git").is_dir() and Path.home() == Path.cwd().parent
             cfg = json.loads(Path("opencode.json").read_text())
             assert "mcp" not in cfg and cfg["permissions"] == [
-                dict(action="*", resource="*", effect="deny")
+                dict(action="*", resource="*", effect="deny"),
+                dict(action="read", resource="*", effect="ask"),
             ]
+            assert cfg["agents"]["build"]["steps"] == 2
             assert "TEST_API_KEY" not in os.environ and "CODEXHOST_RUNTIME_TOKEN" not in os.environ
             assert (
                 dict(action="tool.use", resource="*", effect="deny")
@@ -151,6 +153,8 @@ for line in sys.stdin:
             print("x" * (5 << 20), flush=True)
         if case == "native":
             update("tool_call", name="shell", toolCallId="a", status="pending")
+        if case == "native-read":
+            update("tool_call", name="read", toolCallId="b", status="pending")
         if case == "running":
             update("tool_call", status="in_progress")
         if case == "redirect":
@@ -171,6 +175,18 @@ for line in sys.stdin:
             say("ok")
         elif case == "same":
             propose("route")
+        elif case == "invalid":
+            # Valid ACP/MCP pair, invalid type for read_file.path.
+            propose(42)
+        elif case == "repeat":
+            import re
+
+            if "ACTUAL results" in text:
+                propose(results(text)[0]["arguments"]["path"])
+            else:
+                path = re.search(r"/[^ ]+\.txt", text)
+                assert path
+                propose(path[0])
         elif case == "tiny":
             say("<")
         elif case == "deny":

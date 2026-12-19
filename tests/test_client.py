@@ -156,6 +156,16 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(len(c.stats), 1)
                 self.assertFalse(c.warm)
 
+    def test_blocked_batches_signal_no_automatic_replay(self):
+        from wing.actions import RejectedAction
+
+        for case in ("tool-cancelled", "native", "access", "mix", "forged", "nested", "redirect"):
+            with self.subTest(case=case), client(case) as c:
+                with self.assertRaises(RejectedAction):
+                    list(request(c, stream=True))
+                self.assertFalse(c.warm)
+                self.assertEqual([s["proposals"] for s in c.stats], [0])
+
     def test_prose_echo_is_not_a_tool_request(self):
         with client("echo") as c:
             r = request(c).choices[0]
@@ -164,13 +174,17 @@ class ClientTests(unittest.TestCase):
             self.assertIn("<wing>", r.message.content)
 
     def test_parallel_verified_batch_released_atomically(self):
+        from wing.actions import RejectedAction
+
         with client("multi") as c:
             msg = request(c).choices[0].message
             self.assertEqual(len(msg.tool_calls), 2)
             self.assertNotEqual(msg.tool_calls[0].id, msg.tool_calls[1].id)
             self.assertFalse(msg.content)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(RejectedAction, "too many proposals"):
                 request(c, parallel_tool_calls=False)
+            self.assertEqual(c.stats[-1]["proposals"], 0)
+            self.assertFalse(c.warm)
 
     def test_deadline_after_first_chunk_cannot_commit(self):
         with client("slow") as c:
@@ -265,11 +279,23 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(request(c, messages=trail).choices[0].finish_reason, "tool_calls")
 
     def test_none_has_no_mcp_and_required_fails_closed(self):
+        from wing.actions import RejectedAction
+
         with client("disabled") as c:
             self.assertEqual(request(c, tool_choice="none").choices[0].finish_reason, "stop")
         with client("echo") as c:
-            with self.assertRaises(ValueError):
+            with self.assertRaises(RejectedAction):
                 list(request(c, tool_choice="required", stream=True))
+
+    def test_native_read_is_never_a_hermes_proposal(self):
+        from wing.actions import RejectedAction
+
+        for choice in ("auto", "none"):
+            with self.subTest(choice=choice), client("native-read") as c:
+                with self.assertRaisesRegex(RejectedAction, "native read blocked"):
+                    list(request(c, tools=TOOLS, tool_choice=choice, stream=True))
+                self.assertFalse(c.warm)
+                self.assertEqual([r["proposals"] for r in c.stats], [0])
 
     def test_close_cancels_inflight_read_without_orphan_helper(self):
         from concurrent.futures import ThreadPoolExecutor

@@ -5,7 +5,22 @@ import os
 from providers import register_provider
 from providers.base import ProviderProfile
 
+from .wing.acp import RateLimited
+from .wing.actions import RejectedAction
 from .wing.catalog import DEFAULT, MODELS
+
+
+def _classify(error, **_):
+    if isinstance(error, RateLimited):
+        reason = "rate_limit"
+    elif isinstance(error, RejectedAction):
+        reason = "format_error"
+    else:
+        return None
+    # Decline all three: a 429 marked only non-retryable still enters backoff.
+    return dict(
+        reason=reason, retryable=False, should_fallback=False, should_rotate_credential=False
+    )
 
 
 class OpenWing(ProviderProfile):
@@ -43,6 +58,7 @@ register_provider(
         description="OpenCode Free · Hermes tools",
         base_url="process://openwing",
         auth_type="external_process",
+        classify_api_error=_classify,
         process_command="opencode",
         process_args=("acp",),
         process_command_env_vars=("OPENWING_COMMAND",),

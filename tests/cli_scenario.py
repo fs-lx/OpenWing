@@ -6,8 +6,10 @@ Hermes workspace. No code from this file ships in the installed provider.
 """
 
 import json
+import secrets
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +28,14 @@ class TestServer(ThreadingHTTPServer):
     offered: list[list[str]]
     mode: str
 
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.requests: list[bool] = []
+        self.offered = []
+        self.marker = secrets.token_hex(24)
+        self.marker_seen = False
+        self.read_schema: dict | None = None
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -37,10 +47,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.marker_seen |= self.server.marker in json.dumps(body)
         names = [x["function"]["name"] for x in body.get("tools", [])]
-        active = bool(names) and body.get("tool_choice") != "none"
+        # 2.6.4 keeps the catalog on the final step but omits tool_choice=none.
+        # On a wrap-up, respond to the tool results, don't submit a second pair.
+        last = next(
+            (m["role"] for m in reversed(body["messages"]) if m["role"] in ("user", "tool")),
+            None,
+        )
+        active = last == "user" and bool(names) and body.get("tool_choice") != "none"
+        self.server.requests.append(active)
         if active:
             self.server.offered.append(names)
+        if active and self.server.mode == "limited":
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "87")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"Rate limit reached: private diagnostic"}}')
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -56,7 +81,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(data) + "\n\n").encode())
             self.wfile.flush()
 
-        if active and self.server.mode == "parallel":
+        if self.server.mode == "native" and len(self.server.requests) == 1:
+            # Target a real file in the empty test workspace, not an invalid path.
+            self.server.read_schema = next(
+                (
+                    t["function"]["parameters"]
+                    for t in body["tools"]
+                    if t["function"]["name"] == "read"
+                ),
+                None,
+            )
+            call = dict(
+                index=0,
+                id="native",
+                type="function",
+                function=dict(name="read", arguments=json.dumps({"path": "sentinel.txt"})),
+            )
+            emit(dict(role="assistant", tool_calls=[call]))
+            emit({}, "tool_calls")
+        elif active and self.server.mode == "parallel":
             calls = [
                 dict(
                     index=i,
@@ -75,11 +118,115 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class RealCLI(unittest.TestCase):
+    def test_native_read_denied_by_cli_even_without_client_interception(self):
+        from jsonschema import Draft202012Validator
+        from referencing import Registry
+
+        from wing.acp import Peer
+        from wing.dialogue import Request
+
+        MODELS[MODEL] = ()
+        self.addCleanup(MODELS.pop, MODEL)
+        for tools in (None, TOOLS):
+            with self.subTest(mcp=bool(tools)), TestServer(("127.0.0.1", 0), Handler) as http:
+                http.mode = "native"
+                t = threading.Thread(target=http.serve_forever, daemon=True)
+                t.start()
+                try:
+                    until = time.monotonic() + 30
+                    argv = [
+                        sys.executable,
+                        "-I",
+                        str(Path(__file__).with_name("loopback.py").resolve()),
+                        str(http.server_port),
+                    ]
+                    specs = Request([dict(role="user", content="fixture")], tools).tools
+                    with Peer(argv, until, tools=specs) as peer:
+                        (peer.cwd / "sentinel.txt").write_text(http.marker)
+                        peer.select(MODEL, None, until)
+                        self.check_native_denial(peer, until, http.marker)
+                finally:
+                    http.shutdown()
+                    t.join(2)
+                expected = ["read", "hermes_read_file"] if tools else ["read"]
+                self.assertCountEqual(http.offered[0], expected)
+                schema = http.read_schema
+                if not isinstance(schema, dict):
+                    self.fail("Missing native read schema")
+                Draft202012Validator(schema, registry=Registry()).validate({"path": "sentinel.txt"})
+                self.assertFalse(http.marker_seen)
+
+    def check_native_denial(self, peer, until, marker):
+        # Observe the policy decision directly. Peer.ask normally aborts at pending.
+        wire = peer.wire
+        ident = wire.seq + 1
+        wire.send(
+            dict(
+                id=ident,
+                method="session/prompt",
+                params=dict(sessionId=peer.sid, prompt=[dict(type="text", text="Fixture.")]),
+            ),
+            until,
+        )
+        statuses = []
+        while True:
+            msg = wire.read(until)
+            self.assertNotIn(marker, json.dumps(msg))
+            if "method" not in msg:
+                self.assertEqual(msg["id"], ident)
+                self.assertEqual(msg["result"]["stopReason"], "end_turn")
+                break
+            self.assertNotIn("id", msg, "unexpected permission request")
+            u = msg.get("params", {}).get("update", {})
+            if u.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                statuses.append(u["status"])
+                if u["status"] == "pending":
+                    self.assertEqual(u["name"], "read")
+                if u["status"] == "in_progress":
+                    self.assertEqual(u["rawInput"], {"path": "sentinel.txt"})
+                if u["status"] == "failed":
+                    self.assertIn("Blocked by configuration policy", u["rawOutput"]["error"])
+        self.assertEqual(statuses, ["pending", "in_progress", "failed"])
+
+    def test_only_the_main_request_on_rate_limit(self):
+        from wing.acp import RateLimited
+
+        MODELS[MODEL] = ()
+        self.addCleanup(MODELS.pop, MODEL)
+        with TestServer(("127.0.0.1", 0), Handler) as http:
+            http.mode = "limited"
+            t = threading.Thread(target=http.serve_forever, daemon=True)
+            t.start()
+            try:
+                with Client(
+                    argv=[
+                        sys.executable,
+                        "-I",
+                        str(Path(__file__).with_name("loopback.py").resolve()),
+                        str(http.server_port),
+                    ]
+                ) as client:
+                    with self.assertRaises(RateLimited) as caught:
+                        client.create(
+                            model=MODEL,
+                            messages=[dict(role="user", content="Offline throttle fixture.")],
+                            tools=TOOLS,
+                            wing_session="local",
+                            timeout=20,
+                        )
+                    self.assertEqual(caught.exception.body, {"retry_after": 87})
+                    self.assertNotIn("private", str(caught.exception))
+                    self.assertFalse(client.warm)
+                    self.assertEqual([s["proposals"] for s in client.stats], [0])
+            finally:
+                http.shutdown()
+                t.join(2)
+            self.assertEqual(http.requests, [True])
+
     def test_actual_catalog_and_parallel_receipts(self):
         MODELS[MODEL] = ()
         self.addCleanup(MODELS.pop, MODEL)
         with TestServer(("127.0.0.1", 0), Handler) as http:
-            http.offered = []
             http.mode = "parallel"
             t = threading.Thread(target=http.serve_forever, daemon=True)
             t.start()
@@ -123,7 +270,10 @@ class RealCLI(unittest.TestCase):
                     response = turn(history)
                     self.assertEqual(response.content, LITERAL)
                     self.assertFalse(response.tool_calls)
-                    self.assertEqual(http.offered, [["hermes_read_file"]] * 2)
+                    self.assertEqual(len(http.offered), 2)
+                    for names in http.offered:
+                        self.assertCountEqual(names, ["hermes_read_file", "read"])
+                    self.assertEqual(http.requests, [True, False, True])
                     self.assertEqual([s["reused"] for s in client.stats], [False, True])
                     disabled = client.create(
                         model=MODEL,
@@ -134,9 +284,9 @@ class RealCLI(unittest.TestCase):
                         timeout=30,
                     )
                     self.assertFalse(disabled.choices[0].message.tool_calls)
-                    self.assertEqual(http.offered[2:], [])
-                    self.assertEqual(disabled.choices[0].message.content, "Not the actual result.")
-                    self.assertEqual(len(http.offered), 2)
+                    self.assertEqual(http.offered[2:], [["read"]])
+                    self.assertEqual(disabled.choices[0].message.content, LITERAL)
+                    self.assertEqual(http.requests, [True, False, True, True])
                     self.assertFalse(client.stats[-1]["reused"])
                     # Exercise a large catalog with names that would collide after normalization.
                     candidates = ["read-file", "read_file", "工具", "remote__" + "n" * 80] + [
@@ -153,7 +303,7 @@ class RealCLI(unittest.TestCase):
                     ]
                     client.create(model=MODEL, messages=history[:1], tools=catalog, timeout=30)
                     self.assertCountEqual(
-                        http.offered[-1], ["hermes_" + label(n) for n in candidates]
+                        http.offered[-1], ["read", *("hermes_" + label(n) for n in candidates)]
                     )
             finally:
                 http.shutdown()

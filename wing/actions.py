@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from .wire import Failure, encode
 
 
+class RejectedAction(Failure):
+    """Do not invite a second attempt at a blocked or ambiguous tool batch."""
+
+
 @dataclass(frozen=True)
 class Proposal:
     name: str
@@ -27,17 +31,17 @@ def receipt(event):
         or not isinstance(output.get("metadata", {}), dict)
         or output.get("metadata", {}).get("truncated")
     ):
-        raise Failure("OpenWing: invalid proposal output")
+        raise RejectedAction("OpenWing: invalid proposal output")
     if (
         not isinstance(content, list)
         or len(content) != 1
         or not isinstance(content[0], dict)
         or content[0].get("type") != "content"
     ):
-        raise Failure("OpenWing: missing receipt")
+        raise RejectedAction("OpenWing: missing receipt")
     part = content[0].get("content")
     if not isinstance(part, dict) or part.get("type") != "text":
-        raise Failure("OpenWing: invalid receipt")
+        raise RejectedAction("OpenWing: invalid receipt")
     return part.get("text")
 
 
@@ -60,7 +64,7 @@ class Batch:
             or ":" in ident
             or "opencode/child-session" in (u.get("_meta") or {})
         ):
-            raise Failure("OpenWing: invalid or nested tool call")
+            raise RejectedAction("OpenWing: invalid or nested tool call")
         if u.get("sessionUpdate") == "tool_call":
             if (
                 status != "pending"
@@ -70,7 +74,7 @@ class Batch:
                 or name not in self.names
                 or u.get("rawInput") not in (None, {})
             ):
-                raise Failure("OpenWing: unexpected or duplicate pending action")
+                raise RejectedAction("OpenWing: unexpected or duplicate pending action")
             self.calls[ident] = Call(name)
             return
         call = self.calls.get(ident)
@@ -80,29 +84,29 @@ class Batch:
             or name not in (None, call.wire)
             or u.get("sessionUpdate") != "tool_call_update"
         ):
-            raise Failure("OpenWing: unpaired action update")
+            raise RejectedAction("OpenWing: unpaired action update")
         if status == "in_progress":
             args = u.get("rawInput")
             if not isinstance(args, dict):
-                raise Failure("OpenWing: invalid action arguments")
+                raise RejectedAction("OpenWing: invalid action arguments")
             if call.args is None:
                 self.size += len(encode(args).encode())
                 if self.size > 1_000_000:
-                    raise Failure("OpenWing: action batch too large")
+                    raise RejectedAction("OpenWing: action batch too large")
                 call.args = args
             elif encode(args) != encode(call.args):
-                raise Failure("OpenWing: action arguments changed")
+                raise RejectedAction("OpenWing: action arguments changed")
             return
         if status != "completed" or call.args is None or "rawInput" in u:
-            raise Failure("OpenWing: proposal not confirmed")
+            raise RejectedAction("OpenWing: proposal not confirmed")
         text = receipt(u)
         signature = encode([call.wire, call.args])
         if signature in self.seen or not self.turn.check(call.wire, call.args, text):
-            raise Failure("OpenWing: forged or repeated proposal")
+            raise RejectedAction("OpenWing: forged or repeated proposal")
         self.seen.add(signature)
         call.complete = True
 
     def finish(self):
         if not self.turn.seal() or not all(c.complete for c in self.calls.values()):
-            raise Failure("OpenWing: incomplete proposal batch")
+            raise RejectedAction("OpenWing: incomplete proposal batch")
         return [Proposal(self.names[c.wire], c.args) for c in self.calls.values()]
