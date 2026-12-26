@@ -23,6 +23,11 @@ def option(data, key):
     ]
 
 
+def selected(data):
+    """Values pinned during a prompt; catalog lists may churn, these may not."""
+    return [option(data, key)[0] for key in ("mode", "model", "effort")]
+
+
 class RateLimited(Failure):
     """Safe 429 for Hermes. Never expose raw diagnostics or response headers."""
 
@@ -86,7 +91,7 @@ class Peer(AbstractContextManager):
                 until,
                 protocolVersion=1,
                 clientCapabilities={},
-                clientInfo={"name": "openwing", "version": "0.2.1"},
+                clientInfo={"name": "openwing", "version": "0.2.2"},
             )
             if info.get("protocolVersion") != 1:
                 raise Failure("OpenWing: unsupported ACP")
@@ -172,8 +177,19 @@ class Peer(AbstractContextManager):
                     raise RejectedAction("OpenWing: native tool blocked")
                 self.batch.event(u)
             elif kind == "config_option_update" and method == "session/prompt":
-                if u.get("configOptions") != self.config.get("configOptions"):
+                # OpenCode also announces catalog refreshes (new or renamed models, modes)
+                # this way after model.updated/provider.updated. Accept list churn while the
+                # pinned model, effort and mode stay the same and the model stays offered;
+                # any other change is a selection change and aborts the turn.
+                try:
+                    update = {"configOptions": u.get("configOptions")}
+                    same = selected(update) == selected(self.config)
+                    same = same and selected(update)[1] in option(update, "model")[1]
+                except Failure:
+                    same = False
+                if not same:
                     raise RejectedAction("OpenWing: selection changed during prompt")
+                self.config = {**self.config, "configOptions": update["configOptions"]}
             elif kind not in (
                 "usage_update",
                 "agent_thought_chunk",

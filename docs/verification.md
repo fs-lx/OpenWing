@@ -1,4 +1,4 @@
-# OpenWing 0.2.1 · 工具调用与复现
+# OpenWing 0.2.2 · 工具调用与复现
 
 ```text
 用户 → Hermes → OpenWing → opencode acp → 模型
@@ -56,6 +56,8 @@ python3 -B tests/verify.py --live --case read
 ```
 
 ## 实测边界
+
+0.2.2（2026-12-26）针对 OpenCode 2.6.7：新会话刚建立时目录可能尚未补齐，`provider.updated` / `model.updated` 之后的 `config_option_update` 会在 prompt 期间到达。OpenWing 现在核对 `mode`、`model`、`effort` 的当前值，并要求当前模型仍在 `model` 的可选列表中；只有列表或名称变化时接受新目录并继续本轮，任何选中项变化或当前模型下架仍以 `selection changed during prompt` 终止本轮。65 项单元测试（新增覆盖：目录刷新继续、改模/改档/下架拒绝、插件源码与普通标题不误判为隐私字段），`tests/verify.py` 离线 pair 与 `--live --case read`（真实 OpenCode 2.6.7、DeepSeek 免费模型、low 档）通过。
 
 Linux，OpenCode 2.5.1，Hermes Agent 1.0.2（757397c）。单元测试覆盖 Python 3.11、3.13、3.14。Build 目录协商不发送提示，不等于额度可用。模型端可见工具清单通过回环服务核对，不能只从配置文件推断。回环协议另测 OpenCode 2.6.4：它收尾时仍发送工具清单，但不一定发送 `tool_choice=none`。测试根据最新的用户消息或工具结果区分阶段，不把收尾当成第二次提议；运行代码仍拒绝重复调用。
 

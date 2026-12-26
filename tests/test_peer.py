@@ -42,6 +42,20 @@ class Exchange(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "model"):
                 list(p.ask("hello", "opencode/new-free", "low", time.monotonic() + 2))
 
+    def test_catalog_refresh_during_prompt_keeps_selection(self):
+        with peer("refresh") as p:
+            for n in range(2):
+                self.assertEqual(
+                    list(p.ask("hello", catalog.DEFAULT, "low", time.monotonic() + 2)),
+                    ["Hi", str(n), {"inputTokens": 5}],
+                )
+
+    def test_selection_changes_during_prompt_are_rejected(self):
+        for case in ("redirect-model", "redirect-effort", "redirect-missing"):
+            with self.subTest(case=case), peer(case) as p:
+                with self.assertRaisesRegex(RuntimeError, "selection changed"):
+                    list(p.ask("hello", catalog.DEFAULT, "low", time.monotonic() + 2))
+
     def test_errors_are_bounded_and_redacted(self):
         for case, reason in [
             ("free", "free allowance"),

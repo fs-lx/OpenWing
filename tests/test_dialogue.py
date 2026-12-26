@@ -73,12 +73,40 @@ class Dialogue(unittest.TestCase):
         for value in [
             '{"CODEXHOST_RUNTIME_TOKEN":"synthetic"}',
             "CODEXHOST_RUNTIME_ENDPOINT: synthetic",
-            "This Session runs inside codexhost.\nRuntime identity for this Thread:",
+            "CODEXHOST_CLI_PATH = /opt/codexhost",
+            "cht_" + "a1" * 10,
         ]:
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                Request([USER, dict(role="tool", content=value, tool_call_id="x")], TOOLS)
-        with self.assertRaises(ValueError):
-            self.request("This Session runs inside codexhost.\npartial")
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "private host"):
+                Request(self.with_result(value), TOOLS)
+        with self.assertRaisesRegex(ValueError, "private host"):
+            self.request("hello cht_" + "b2" * 10)
+
+    def with_result(self, value):
+        call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "x"}'},
+                }
+            ],
+        }
+        row = {"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": value}
+        return [USER, call, row]
+
+    def test_plugin_source_and_plain_headings_are_not_metadata(self):
+        from pathlib import Path
+
+        from wing.dialogue import Request
+
+        source = Path(__file__).resolve().parents[1].joinpath("wing", "dialogue.py").read_text()
+        result = Request(self.with_result(source), TOOLS).history[2]["content"]
+        self.assertEqual(result, source)
+        headings = "This Session runs inside codexhost.\nRuntime identity for this Thread:"
+        prompt = self.request(headings + "\nhello").prompt()
+        self.assertIn("Runtime identity for this Thread:", prompt)
 
     def test_deferred_requests_freeze_nested_input(self):
         from copy import deepcopy

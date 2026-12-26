@@ -13,8 +13,13 @@ from .bridge import PREFIX, label
 from .wire import decode, encode
 
 END = "(end of codexhost delegation note; the user's message follows)"
+# Only actual host-private values are matched: the CODEXHOST_* assignments the host preamble
+# carries and a cht_ runtime token. Its plain headings ("This Session runs inside codexhost.",
+# "Runtime identity for this Thread:", the END sentence) are not secrets and appear in this
+# file's own source, so matching them blocks any session that reads this plugin: a tool result
+# stays in history and is resent with every request.
 PRIVATE = re.compile(
-    r"CODEXHOST_(?:RUNTIME_(?:TOKEN|ENDPOINT)|CLI_PATH|THREAD_ID)[\x22\x27\\]*\s*[=:]|This Session runs inside codexhost\.|\bcht_[A-Za-z0-9_-]{16,}|Runtime identity for this Thread:|end of codexhost delegation note",
+    r"CODEXHOST_(?:RUNTIME_(?:TOKEN|ENDPOINT)|CLI_PATH|THREAD_ID)[\x22\x27\\]*\s*[=:]|\bcht_[A-Za-z0-9_-]{16,}",
     re.I,
 )
 

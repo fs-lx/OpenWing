@@ -159,6 +159,18 @@ for line in sys.stdin:
             update("tool_call", status="in_progress")
         if case == "redirect":
             update("config_option_update", **{"configOptions": []})
+        if case == "refresh":
+            values["model"].append("opencode/late-free")
+            update("config_option_update", **options())
+        if case == "redirect-model":
+            current["model"] = "paid"
+            update("config_option_update", **options())
+        if case == "redirect-effort":
+            current["effort"] = "high"
+            update("config_option_update", **options())
+        if case == "redirect-missing":
+            values["model"] = [x for x in values["model"] if x != model]
+            update("config_option_update", **options())
         if case == "bad-json":
             print("not-json", flush=True)
         if case == "bad-usage":
