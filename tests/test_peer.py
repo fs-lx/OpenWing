@@ -130,6 +130,35 @@ class Exchange(unittest.TestCase):
                 self.assertNotIn("provider.free-limit", str(caught.exception))
                 self.assertEqual(caught.exception.body, {})
 
+    def test_acp_quota_exceeded_is_terminal_rate_limit(self):
+        from wing.acp import RateLimited, reject
+
+        for error, seconds in [
+            (
+                {
+                    "code": -32003,
+                    "message": "Quota exceeded",
+                    "data": {
+                        "service": "session",
+                        "errorName": "provider.quota",
+                        "retryAfterMs": 61000,
+                    },
+                },
+                61,
+            ),
+            ({"data": {"errorName": "provider.quota", "status": 402}}, None),
+            ({"code": -32003, "message": "Quota exceeded"}, None),
+            ({"data": {"type": "provider.quota"}, "message": "private"}, None),
+        ]:
+            with self.subTest(error=error), self.assertRaises(RateLimited) as caught:
+                reject({**error, "response": {"body": "private diagnostic"}})
+            exc = caught.exception
+            self.assertEqual(exc.status_code, 429)
+            self.assertEqual(exc.body.get("retry_after"), seconds)
+            self.assertIn("provider.quota", str(exc))
+            self.assertNotIn("free allowance", str(exc))
+            self.assertNotIn("private", str(exc) + str(exc.body))
+
     def test_malformed_hints_or_unrelated_numbers_are_not_quota_signals(self):
         from wing.acp import RateLimited, reject
 

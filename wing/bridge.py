@@ -153,7 +153,7 @@ def handle(directory, tools, method, params):
         return dict(
             protocolVersion=params["protocolVersion"],
             capabilities={"tools": {}},
-            serverInfo={"name": "OpenWing proposals", "version": "0.2.2"},
+            serverInfo={"name": "OpenWing proposals", "version": "0.2.3"},
         )
     if method == "ping":
         return {}

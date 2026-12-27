@@ -29,23 +29,27 @@ def selected(data):
 
 
 class RateLimited(Failure):
-    """Safe 429 for Hermes. Never expose raw diagnostics or response headers."""
+    """Safe quota/rate failure for Hermes. Never expose raw diagnostics or response headers."""
 
     status_code = 429
 
-    def __init__(self, free, delay_ms):
-        reason = (
-            "free allowance limit on this request (provider.free-limit); account quota unknown"
-            if free
-            else "rate limit on this request"
-        )
+    def __init__(self, free, delay_ms, quota=False):
         self.body = {}
-        hint = "wait before trying again"
+        hint = "not retried automatically" if quota else "wait before trying again"
         # Drop bogus durations rather than publishing a misleading earlier time.
         if type(delay_ms) is int and 0 < delay_ms <= 366 * 86_400_000:
             seconds = (delay_ms + 999) // 1000
             self.body["retry_after"] = seconds
             hint = f"suggested wait: {seconds}s (not a guaranteed reset)"
+        if quota:
+            # ACP -32003: terminal provider.quota, not a per-request free allowance.
+            super().__init__(f"OpenWing: OpenCode quota exhausted (provider.quota); {hint}")
+            return
+        reason = (
+            "free allowance limit on this request (provider.free-limit); account quota unknown"
+            if free
+            else "rate limit on this request"
+        )
         super().__init__(f"OpenWing: OpenCode {reason} (429); {hint}")
 
 
@@ -59,6 +63,15 @@ def reject(error):
     status = info.get("status", outer.get("status"))
     message = info.get("message") or outer.get("message")
     text = message.lower() if isinstance(message, str) else ""
+    # OpenCode 2.6.7 reports terminal provider.quota as ACP -32003 / "Quota exceeded".
+    # Handle it before the 429 gate: quota errors may carry a non-429 status.
+    quota = (
+        kind == "provider.quota"
+        or outer.get("code") == -32003
+        or bool(re.search(r"\bquota exceeded\b", text))
+    )
+    if quota:
+        raise RateLimited(False, info.get("retryAfterMs"), quota=True)
     if status in (None, 429, "429"):
         free = kind == "provider.free-limit" or bool(
             re.search(r"\b(?:free usage limit|provider\.free-limit)\b", text)
@@ -91,7 +104,7 @@ class Peer(AbstractContextManager):
                 until,
                 protocolVersion=1,
                 clientCapabilities={},
-                clientInfo={"name": "openwing", "version": "0.2.2"},
+                clientInfo={"name": "openwing", "version": "0.2.3"},
             )
             if info.get("protocolVersion") != 1:
                 raise Failure("OpenWing: unsupported ACP")

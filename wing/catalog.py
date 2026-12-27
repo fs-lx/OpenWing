@@ -11,7 +11,6 @@ MODELS = {
     "opencode/mimo-v2.6-flash-free": (),
     "opencode/flint-v1.1-free": (),
     "opencode/iceman-free": (),
-    "opencode/subq-savant-1.4-free": ("low", "high", "max"),
     "opencode/big-pickle": (),
 }
 

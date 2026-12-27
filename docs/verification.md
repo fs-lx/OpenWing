@@ -1,4 +1,4 @@
-# OpenWing 0.2.2 · 工具调用与复现
+# OpenWing 0.2.3 · 工具调用与复现
 
 ```text
 用户 → Hermes → OpenWing → opencode acp → 模型
@@ -56,6 +56,8 @@ python3 -B tests/verify.py --live --case read
 ```
 
 ## 实测边界
+
+0.2.3（2026-12-27）：OpenCode 2.6.7 将终止性的 `provider.quota` 报为 ACP `-32003` / “Quota exceeded”（上游 PR #73743）。OpenWing 现在先于 429 分支识别它，归类为不可自动重试、不回退、不轮换凭证的限额失败，提示 `provider.quota`，不与单次 `provider.free-limit` 混淆。同时按 2.6.7 的 Build/Plan 目录下架 `opencode/subq-savant-1.4-free`（审核清单 10 → 9）。66 项单元测试、`tests/verify.py` 全部离线用例（pair / fresh / parallel / deny / free / repeat / invalid / native-read）、`tests/cli_scenario.py` 与 `python3 -m wing --check-all` 通过。当前 npm `latest` 与 GitHub 最新稳定标签均为 2.6.7（2026-12-22）。
 
 0.2.2（2026-12-26）针对 OpenCode 2.6.7：新会话刚建立时目录可能尚未补齐，`provider.updated` / `model.updated` 之后的 `config_option_update` 会在 prompt 期间到达。OpenWing 现在核对 `mode`、`model`、`effort` 的当前值，并要求当前模型仍在 `model` 的可选列表中；只有列表或名称变化时接受新目录并继续本轮，任何选中项变化或当前模型下架仍以 `selection changed during prompt` 终止本轮。65 项单元测试（新增覆盖：目录刷新继续、改模/改档/下架拒绝、插件源码与普通标题不误判为隐私字段），`tests/verify.py` 离线 pair 与 `--live --case read`（真实 OpenCode 2.6.7、DeepSeek 免费模型、low 档）通过。
 
